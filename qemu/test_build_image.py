@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from qemu.sandbox import qemu_command
 from qemu.build_image import SEED_FILES, build_script
 from qemu.provision_agents import (AGENTS, PACKAGES, PLAYWRIGHT_BROWSERS, PLAYWRIGHT_VERSION,
-                                   UBUNTU_POOL, WEBKIT_UBUNTU_DEBS, WEBKIT_UBUNTU_LIBRARIES,
+                                   LAUNCHPAD_FILES, WEBKIT_UBUNTU_DEBS, WEBKIT_UBUNTU_LIBRARIES,
                                    X264_DEB, X264_LIBRARY, claude_install_command,
                                    deb_libraries, pi_install_command)
 
@@ -69,9 +69,10 @@ class BuildTests(unittest.TestCase):
         self.assertEqual(set(PLAYWRIGHT_BROWSERS), {'firefox', 'chromium', 'webkit'})
 
     def test_webkit_ubuntu_libraries_are_pinned(self):
-        self.assertTrue(UBUNTU_POOL.startswith('https://'))
-        for pool_path, digest in [*WEBKIT_UBUNTU_DEBS.items(), X264_DEB]:
-            self.assertRegex(pool_path, r'^(main|universe)/.+_amd64\.deb$')
+        self.assertTrue(LAUNCHPAD_FILES.startswith('https://'))
+        for file_name, digest in [*WEBKIT_UBUNTU_DEBS.items(), X264_DEB]:
+            # A bare file name: Launchpad keys its files by name alone.
+            self.assertRegex(file_name, r'^[^/]+_amd64\.deb$')
             self.assertRegex(digest, r'^[0-9a-f]{64}$')
         # Each library carries the exact soname WebKit links against.
         for name in [*WEBKIT_UBUNTU_LIBRARIES, X264_LIBRARY]:

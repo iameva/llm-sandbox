@@ -76,15 +76,20 @@ PLAYWRIGHT_BROWSERS_PATH = '/opt/ms-playwright'
 # Hashes come from the noble and noble-updates package indexes, fetched
 # over HTTPS on 2026-09-26. A Playwright bump that moves off the Ubuntu
 # 24.04 build needs new pins.
-UBUNTU_POOL = 'https://archive.ubuntu.com/ubuntu/pool/'
+#
+# The files come from Launchpad, which keeps every version it has published.
+# archive.ubuntu.com drops a noble-updates file soon after a newer update
+# replaces it: libicu74 3.1 returned 404 there by 2026-12-11. Launchpad
+# redirects to launchpadlibrarian.net, also over HTTPS.
+LAUNCHPAD_FILES = 'https://launchpad.net/ubuntu/+archive/primary/+files/'
 WEBKIT_UBUNTU_DEBS = {
-    'main/i/icu/libicu74_74.2-1ubuntu3.1_amd64.deb':
+    'libicu74_74.2-1ubuntu3.1_amd64.deb':
         'c9a70989678660eed9a1e904c74fa043da8bec8e2036856fc16e31ced79b04f8',
-    'main/libj/libjpeg-turbo/libjpeg-turbo8_2.1.5-2ubuntu2_amd64.deb':
+    'libjpeg-turbo8_2.1.5-2ubuntu2_amd64.deb':
         'f68b5b23bc8a1688fb787d2aed7e2cdf895a73022f6a5025e183162dac4500b2',
 }
 WEBKIT_UBUNTU_LIBRARIES = ['libicudata.so.74', 'libicui18n.so.74', 'libicuuc.so.74', 'libjpeg.so.8']
-X264_DEB = ('universe/x/x264/libx264-164_0.164.3108+git31e19f9-1_amd64.deb',
+X264_DEB = ('libx264-164_0.164.3108+git31e19f9-1_amd64.deb',
             '7a410be6797c32357a2b7f0cc68ee14ae0e3b652bb17d16cdc941e4d830c7842')
 X264_LIBRARY = 'libx264.so.164'
 X264_DIRECTORY = '/usr/local/lib/playwright-x264'
@@ -177,11 +182,11 @@ def install_playwright(env, proxy):
     subprocess.run(['chmod', '-R', 'a+rX', PLAYWRIGHT_BROWSERS_PATH], check=True, timeout=120)
 
 
-def fetch_deb(pool_path, digest, env, directory):
-    deb = Path(directory)/Path(pool_path).name
+def fetch_deb(file_name, digest, env, directory):
+    deb = Path(directory)/file_name
     subprocess.run(['curl', '-q', '--fail', '--silent', '--show-error', '--location',
                     '--proto', '=https', '--proto-redir', '=https', '--connect-timeout', '20',
-                    '--max-time', '300', '--retry', '2', UBUNTU_POOL+pool_path, '--output', str(deb)],
+                    '--max-time', '300', '--retry', '2', LAUNCHPAD_FILES+file_name, '--output', str(deb)],
                    env=env, stdin=subprocess.DEVNULL, check=True, timeout=700)
     with deb.open('rb') as stream:
         if hashlib.file_digest(stream, 'sha256').hexdigest() != digest:
@@ -217,8 +222,8 @@ def install_webkit_ubuntu_libraries(env, browsers_path=PLAYWRIGHT_BROWSERS_PATH,
     try:
         work.mkdir()
         found = {}
-        for pool_path, digest in WEBKIT_UBUNTU_DEBS.items():
-            libraries = deb_libraries(fetch_deb(pool_path, digest, env, work), work/Path(pool_path).stem)
+        for file_name, digest in WEBKIT_UBUNTU_DEBS.items():
+            libraries = deb_libraries(fetch_deb(file_name, digest, env, work), work/Path(file_name).stem)
             found.update({name: libraries/name for name in WEBKIT_UBUNTU_LIBRARIES
                           if (libraries/name).exists()})
         if sorted(found) != sorted(WEBKIT_UBUNTU_LIBRARIES):
