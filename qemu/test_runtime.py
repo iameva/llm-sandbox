@@ -22,7 +22,7 @@ from qemu.runtime_support import disk_cache, finish_artifacts, prune_artifacts, 
 from qemu.sandbox_guest import apply_terminal_size
 from qemu.network_relay import relay
 from qemu.sandbox import (qemu_command, check_helpers, UNIT, USER_DATA,
-                          lock_omp_state, omp_state_mount, state_cache_options, require_omp_mapping)
+                          lock_sqlite_state, sqlite_state_name, state_cache_options, check_state_support)
 
 
 class RuntimeTests(unittest.TestCase):
@@ -34,10 +34,10 @@ class RuntimeTests(unittest.TestCase):
             existing.write_bytes(b'credentials must remain untouched')
             alias = Path(directory)/'alias'
             alias.symlink_to(state, target_is_directory=True)
-            code = ('import os,sys; from qemu.sandbox import lock_omp_state; '
-                    'os.close(lock_omp_state(sys.argv[1]))')
+            code = ('import os,sys; from qemu.sandbox import lock_sqlite_state; '
+                    'os.close(lock_sqlite_state(sys.argv[1], "OMP"))')
             command = [sys.executable, '-c', code, str(alias.resolve())]
-            fd = lock_omp_state(state)
+            fd = lock_sqlite_state(state, 'OMP')
             try:
                 result = subprocess.run(command, cwd=Path(__file__).resolve().parents[1],
                                         capture_output=True, text=True, timeout=10)
@@ -51,7 +51,7 @@ class RuntimeTests(unittest.TestCase):
 
     def test_inherited_omp_lock_outlives_launcher_descriptor(self):
         with tempfile.TemporaryDirectory() as directory:
-            fd = lock_omp_state(directory)
+            fd = lock_sqlite_state(directory, 'OMP')
             try:
                 child = subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
                                          stdin=subprocess.PIPE, pass_fds=(fd,))
@@ -59,33 +59,37 @@ class RuntimeTests(unittest.TestCase):
                 os.close(fd)
             try:
                 with self.assertRaisesRegex(RuntimeError, 'already in use'):
-                    lock_omp_state(directory)
+                    lock_sqlite_state(directory, 'OMP')
             finally:
                 child.communicate(timeout=10)
-            os.close(lock_omp_state(directory))
+            os.close(lock_sqlite_state(directory, 'OMP'))
 
-    def test_only_omp_state_gets_mapping_and_independent_state_locks_do_not_conflict(self):
-        self.assertTrue(omp_state_mount({'target': '/home/fedora/.omp'}))
+    def test_only_sqlite_state_gets_mapping_and_independent_state_locks_do_not_conflict(self):
+        self.assertEqual(sqlite_state_name({'target': '/home/fedora/.omp'}), 'OMP')
+        self.assertEqual(sqlite_state_name({'target': '/home/fedora/.omnigent/'}), 'omnigent')
         for target in ('/home/fedora/.pi', '/home/fedora/.config/codex', '/mnt/report'):
-            self.assertFalse(omp_state_mount({'target': target}))
+            self.assertIsNone(sqlite_state_name({'target': target}))
         self.assertEqual(state_cache_options(), ['--cache=never'])
         self.assertEqual(state_cache_options(True), ['--cache=never', '--allow-mmap'])
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
-            fd = lock_omp_state(first)
+            fd = lock_sqlite_state(first, 'OMP')
             try:
-                os.close(lock_omp_state(second))
+                os.close(lock_sqlite_state(second, 'omnigent'))
             finally:
                 os.close(fd)
 
-    def test_omp_preflight_requires_mapping_support(self):
-        for help_text, supported in [('usage: --cache --allow-mmap', True), ('usage: --cache', False)]:
+    def test_state_preflight_checks_the_options_needed_by_each_export(self):
+        mounts = [{'target': '/home/fedora/.omnigent'},
+                  {'target': '/home/fedora/.config/zsh', 'readonly': True}]
+        for help_text, missing in [('--readonly --allow-mmap', None),
+                                   ('--readonly', '--allow-mmap'), ('--allow-mmap', '--readonly')]:
             with patch('qemu.sandbox.subprocess.run',
                        return_value=subprocess.CompletedProcess([], 0, help_text, '')) as run:
-                if supported:
-                    require_omp_mapping('/host/virtiofsd')
+                if missing:
+                    with self.assertRaisesRegex(ValueError, missing):
+                        check_state_support('/host/virtiofsd', mounts)
                 else:
-                    with self.assertRaisesRegex(ValueError, 'update host virtiofsd'):
-                        require_omp_mapping('/host/virtiofsd')
+                    check_state_support('/host/virtiofsd', mounts)
                 self.assertEqual(run.call_args.args[0], ['/host/virtiofsd', '--help'])
 
     def test_helper_exit_before_qemu_exit_preserves_qemu_status(self):
@@ -389,3 +393,126 @@ class RuntimeTests(unittest.TestCase):
                 else:
                     self.assertIn('guest stopped without a valid exit report', stderr.getvalue())
                     self.assertEqual(len(list(cache.glob('run-*/finished'))), 1)
+
+    def test_workspace_vm_supervisor_reports_ready_and_powers_off_after_the_last_client(self):
+        from qemu import sandbox
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            disk = root/'base.qcow2'
+            disk.write_bytes(b'base')
+            disk.chmod(0o400)
+            workspace = root/'listo'
+            workspace.mkdir()
+            allow = root/'allow.txt'
+            allow.write_text('example.com\n')
+            run = root/'vm'
+            run.mkdir(mode=0o700)
+            host_file = root/'host-file'
+            host_file.write_text('host data')
+            client = os.open(run/'clients.lock', os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(client, fcntl.LOCK_SH)
+            vsock_fd = os.open(os.devnull, os.O_RDONLY)
+            seen = {}
+            class Child:
+                returncode = None
+                def poll(self):
+                    return self.returncode
+                def terminate(self):
+                    self.returncode = 0
+                def wait(self, timeout=None):
+                    return self.returncode
+            class QemuChild(Child):
+                polls = 0
+                def poll(self):
+                    report = seen['report']
+                    if (report/'stop.link').is_symlink() and not (report/'stop').exists():
+                        (report/'stop.link').rename(report/'stop')
+                    if (report/'stop').exists() and not (report/'stop').is_symlink():
+                        seen['stop_after_release'] = 'client' not in seen
+                        (report/'exit.json').write_text('{"returncode": 0}')
+                        self.returncode = 0
+                        return 0
+                    self.polls += 1
+                    if self.polls == 3:
+                        seen['vm.json'] = json.loads((run/'vm.json').read_text())
+                        del seen['client']
+                        os.close(client)
+                    return None
+            class Proxy:
+                ports = {'sandbox': 1234}
+                children = {'sandbox': Child()}
+                def __init__(self, *args, **kwargs):
+                    pass
+                def start(self, key):
+                    pass
+                def close(self):
+                    pass
+            def run_command(argv, **kwargs):
+                if '--help' in argv:
+                    return subprocess.CompletedProcess(argv, 0, '--readonly', '')
+                if argv[0].endswith('qemu-img'):
+                    Path(argv[-1]).write_bytes(b'overlay')
+                elif argv[0].endswith('genisoimage'):
+                    seed = Path(kwargs['cwd'])
+                    seen['meta'] = (seed/'meta-data').read_text()
+                    seen['session'] = json.loads((seed/'session.json').read_text())
+                    seen['seed_files'] = sorted(p.name for p in seed.iterdir())
+            def popen(argv, **kwargs):
+                if '--socket-path' in argv:
+                    Path(argv[argv.index('--socket-path')+1]).touch()
+                    self.assertIs(kwargs['preexec_fn'], sandbox.die_with_parent)
+                    shared = Path(argv[argv.index('--shared-dir')+1])
+                    self.assertEqual('--readonly' in argv, shared == root/'zsh')
+                    return Child()
+                seen['qemu'] = argv
+                seen['qemu_kwargs'] = kwargs
+                drive = argv[argv.index('-drive')+1].split('file=', 1)[1].split(',')[0]
+                seen['report'] = Path(drive).parent/'report'
+                (seen['report']/'ready').write_text('ready')
+                # A hostile guest plants a link where the stop request goes.
+                (seen['report']/'stop.link').symlink_to(host_file)
+                return QemuChild()
+            def keys(directory):
+                directory.mkdir(mode=0o700)
+                for name in ('client_ed25519.pub', 'host_ed25519', 'known_hosts'):
+                    (directory/name).write_text(name)
+            status_read, status_write = os.pipe()
+            with patch.object(sys, 'argv', ['sandbox', '--disk', str(disk), '--workspace', str(workspace),
+                                          '--allow-file', str(allow), '--cache-dir', str(root/'cache'),
+                                          '--serve', str(run), '--status-fd', str(status_write),
+                                          '--mount', f"{root/'zsh'}:/home/fedora/.config/zsh",
+                                          '--hostname', 'listo', '--project-name', 'listo']), \
+                 patch.object(sandbox, 'disk_cache', side_effect=lambda path: path), \
+                 patch.object(sandbox.shutil, 'which', side_effect=lambda name: '/fake/'+name), \
+                 patch.object(sandbox.os, 'access', return_value=True), \
+                 patch.object(sandbox.os, 'geteuid', return_value=1000), \
+                 patch.object(sandbox, 'Processes', Proxy), \
+                 patch.object(sandbox, 'make_ssh_keys', side_effect=keys), \
+                 patch.object(sandbox, 'reserve_cid', return_value=(vsock_fd, 4242)), \
+                 patch.object(sandbox.subprocess, 'run', side_effect=run_command), \
+                 patch.object(sandbox.subprocess, 'Popen', side_effect=popen), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                seen['client'] = True
+                result = sandbox.main()
+            with os.fdopen(status_read) as status:
+                self.assertEqual(status.read(), 'ready\n')
+            self.assertEqual(result, 0)
+            self.assertIn('local-hostname: listo\n', seen['meta'])
+            self.assertTrue(seen['session']['serve'])
+            self.assertTrue(seen['session']['mounts'][0]['readonly'])
+            self.assertTrue((root/'zsh'/'.zshrc').is_file())
+            self.assertEqual(seen['session']['workdir'], '/work/listo')
+            for name in ('sandbox_enter.py', 'ssh_client.pub', 'ssh_host_ed25519'):
+                self.assertIn(name, seen['seed_files'])
+            self.assertIn(f'vhost-vsock-pci,guest-cid=4242,vhostfd={vsock_fd}', seen['qemu'])
+            self.assertIn(vsock_fd, seen['qemu_kwargs']['pass_fds'])
+            self.assertIs(seen['qemu_kwargs']['preexec_fn'], sandbox.die_with_parent)
+            self.assertEqual(seen['vm.json']['cid'], 4242)
+            # No stop request while a client held its shared lock.
+            self.assertTrue(seen['stop_after_release'])
+            self.assertEqual(host_file.read_text(), 'host data')
+            self.assertFalse((run/'vm.json').exists())
+            # The supervisor lock is free again once it has exited.
+            probe = os.open(run/'supervisor.lock', os.O_RDWR)
+            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.close(probe)

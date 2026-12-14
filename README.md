@@ -4,7 +4,7 @@ Run coding agents in a disposable QEMU virtual machine with the current project 
 
 ## Set up and update
 
-Run these commands on the **host**, from this repository, as your normal user. You need Linux with KVM access, QEMU (`qemu-system-x86_64`, `qemu-img`), virtiofsd with `--allow-mmap` support, an ISO maker (genisoimage, xorrisofs or mkisofs), GNU coreutils, Bash and Python 3. Add `~/.local/bin` to your PATH.
+Run these commands on the **host**, from this repository, as your normal user. You need Linux with KVM access, QEMU (`qemu-system-x86_64`, `qemu-img`), virtiofsd with `--readonly` and `--allow-mmap` support, an ISO maker (genisoimage, xorrisofs or mkisofs), GNU coreutils, Bash and Python 3. Add `~/.local/bin` to your PATH.
 
 ```sh
 sh install.sh
@@ -15,7 +15,7 @@ sh install.sh
 
 `install.sh` installs the launchers, the image manager and the runtime; it never builds or downloads an image. `,sandbox-image update` builds a new image in an isolated build VM, boots it to check every agent, tool and both browsers, then selects it for future launches. Running VMs keep their base. Rerun `install.sh` after pulling changes, and `update` to refresh agents and tools. See the [image lifecycle](qemu/IMAGE_LIFECYCLE.md) for configuration, staged activation and rollback.
 
-The image holds Claude, Codex, Pi, OMP, OpenCode and Antigravity (`agy`) at their current releases, plus Rust stable (with `rust-src`), Go, Node and npm, zsh, Neovim, Vim and the other tools listed in `qemu/guest_verify.py`. Playwright's Firefox, Chromium and WebKit live read-only in `/opt/ms-playwright` (`PLAYWRIGHT_BROWSERS_PATH`). WebKit is Playwright's Ubuntu 24.04 build, so the image adds pinned Ubuntu copies of ICU 74, libjpeg8 and libx264 that Fedora lacks; a project pinned to another Playwright version should point that variable under `/workspace`. The Playwright version is pinned in `qemu/provision_agents.py`, because each release expects one browser build. Packages installed during a session disappear with its VM; change the recipe and rebuild to keep them.
+The image holds Claude, Codex, Pi, OMP, OpenCode and Antigravity (`agy`) at their current releases, plus [omnigent](https://github.com/omnigent-ai/omnigent), Rust stable (with `rust-src`), Go, Node and npm, zsh, tmux, Neovim, Vim and the other tools listed in `qemu/guest_verify.py`. Playwright's Firefox, Chromium and WebKit live read-only in `/opt/ms-playwright` (`PLAYWRIGHT_BROWSERS_PATH`). WebKit is Playwright's Ubuntu 24.04 build, so the image adds pinned Ubuntu copies of ICU 74, libjpeg8 and libx264 that Fedora lacks; a project pinned to another Playwright version should point that variable under `/workspace`. The Playwright version is pinned in `qemu/provision_agents.py`, because each release expects one browser build. Packages installed during a session disappear with its VM; change the recipe and rebuild to keep them.
 
 `install.sh` backs up a differing installed allowlist to `egress-allowlist.txt.bak` before replacing it. Each launch loads the allowlist when it starts.
 
@@ -28,6 +28,7 @@ Change into the project you want to work on, then run an installed entry point:
 ,codex-sandbox.sh
 ,opencode-sandbox.sh
 ,agy-sandbox.sh
+,omnigent-sandbox.sh
 ,pi-sandbox.sh
 ,omp-sandbox.sh
 ```
@@ -36,7 +37,27 @@ Missing configuration directories are created on first launch. Authenticate from
 
 `,deepseek-claude-code.sh` is an alias for Claude with the DeepSeek backend. It shares Claude's configuration and sessions, and reads the DeepSeek key from `DEEPSEEK_API_KEY` or the host file `~/.config/deepseek.api`.
 
-Every agent supports `--shell` as its first argument. `,llm-sandbox.sh` opens a shell without agent credentials; use `SANDBOX_LLM_AGENTS=claude,codex,opencode,agy` to opt into those mounts. Additional arguments are passed through unchanged.
+Every agent supports `--shell` as its first argument. The host seeds `~/.config/llm-sandbox/zsh/.zshrc` on first launch and preserves existing settings. Every VM mounts that folder read-only at `/home/fedora/.config/zsh`. Edit the startup files on the host. New shells in a running VM pick up the changes.
+
+`ZDOTDIR` points to a guest directory with links to the shared startup files. History and completion caches stay inside the VM and disappear on shutdown. Any old history files in the host settings folder remain readable by all VMs.
+
+`,llm-sandbox.sh` opens a shell without agent credentials; use `SANDBOX_LLM_AGENTS=claude,codex,opencode,agy,omnigent` to opt into those mounts. Additional arguments are passed through unchanged.
+
+`,omnigent-sandbox.sh` runs omnigent with the Claude, Codex and Pi state mounted, because omnigent drives those agents and needs their logins. With no arguments it runs `omnigent run`, the default agent; a bare `omnigent` would start its background host and exit. Other arguments replace `run`, for example `,omnigent-sandbox.sh claude` or `,omnigent-sandbox.sh run --harness codex`. It takes no `--backend` or `--model`; choose them inside omnigent. Every launch sets `OMNIGENT_ANALYTICS=0`. Its web UI listens inside the VM, which forwards no ports, so use its terminal UI.
+
+### omnigent workspace VMs
+
+omnigent runs one VM per workspace, and every launch is a session in it:
+
+- The first `,omnigent-sandbox.sh` in a folder starts that folder's VM. Each later launch in the same folder, or in a folder below it, joins the root-most running VM as another session, over SSH on vsock. A launch in `listo/web` while `listo` has a VM starts in `listo/web` inside that VM. With no VM at or above the folder, the launch starts a new one there.
+- The VM powers off when its last session ends. A launcher that is killed counts as ended.
+- Each workspace has its own omnigent state in `~/.config/llm-sandbox/omnigent-workspaces/NAME-HASH`, mounted at `/home/fedora/.omnigent`, so different workspaces run at once. A new folder copies the newest omnigent login from the shared `~/.config/llm-sandbox/omnigent` and the other workspace folders, without its host identity. With no login to copy, log in inside the VM once.
+- The VM's hostname is the folder name, so each workspace shows on the omnigent server as its own host. omnigent labels each session with the folder it started in: the guest shows the project at `/work/NAME`, after the host folder's name, and sessions start there.
+- Sessions share the VM: `/tmp`, processes and packages installed while it runs. The first launch fixes memory, CPUs, allowlist, MCP ports and image; a later launch that asks for others says so and joins anyway. End the workspace's sessions to apply new settings or a new image.
+- `--check` and `SANDBOX_BATCH=1` boot their own VM for one command, on the same state, and fail while that workspace's VM runs.
+- The supervisor's log and the SSH keys live in `~/.cache/llm-sandbox/omnigent-vm/NAME-HASH`; the VM's run artifacts follow `SANDBOX_QEMU_KEEP_ARTIFACTS` as usual.
+
+`SANDBOX_OMNIGENT_VM=single` restores the earlier behavior: one VM per launch on the shared `~/.config/llm-sandbox/omnigent`, one at a time. `SANDBOX_LLM_AGENTS=omnigent ,llm-sandbox.sh` also uses the shared folder. For other agents beside omnigent, use the shell, e.g. `SANDBOX_LLM_AGENTS=agy,omnigent ,llm-sandbox.sh`.
 
 ```sh
 ,codex-sandbox.sh --shell
@@ -160,7 +181,9 @@ The direct DeepSeek adapters use its [Anthropic-compatible endpoint](https://api
 
 ## Network policy
 
-Each launch starts its own egress proxy in enforce mode. The VM has QEMU user networking with `restrict=on`: by default its only route out is that proxy, which accepts HTTPS `CONNECT` to hosts on the allowlist and refuses everything else, including private destinations. Explicit host MCP forwards, described below, are the only optional exception. `SANDBOX_ALLOW_FILE` selects the allowlist; the default is the installed `~/.config/llm-sandbox/egress-allowlist.txt`. Restart a run to load allowlist changes. The proxy never intercepts TLS.
+Each launch starts its own egress proxy in enforce mode. The VM has QEMU user networking with `restrict=on`: by default its only route out is that proxy, which accepts HTTPS `CONNECT` to hosts on the allowlist and refuses everything else, including private destinations. Explicit host MCP forwards, described below, are one exception. omnigent workspace VMs are the other: their vsock device, which carries the SSH sessions, also lets the guest open connections to any host process that listens on AF_VSOCK, without the proxy. Most hosts have none; check with `ss --vsock --listening` on the host, and use `SANDBOX_OMNIGENT_VM=single` (no vsock device) if a listener must stay out of reach. Guests cannot reach each other over vsock. `SANDBOX_ALLOW_FILE` selects the allowlist; the default is the installed `~/.config/llm-sandbox/egress-allowlist.txt`. Restart a run to load allowlist changes. The proxy never intercepts TLS.
+
+Clients need no proxy settings. The guest session answers every DNS lookup with its own placeholder address from `198.18.0.0/15`, and nftables sends TCP to those addresses to a relay inside the guest. The relay maps the address back to the name and asks the host proxy for `CONNECT name:port`, so the host proxy still decides. Clients that use `HTTPS_PROXY` keep going to the proxy directly. Other traffic to addresses outside the VM is refused at once instead of timing out. Root in the guest can undo the relay, but that only cuts its own access: the host proxy stays the one network route out (MCP forwards and an omnigent workspace VM's vsock aside, as above). Limits: TCP only (UDP and HTTP/3 are refused), port 443 only, and clients that connect to a literal IP address or use their own DNS over HTTPS get no name and are refused. A refused connection opens and then closes at once; the proxy's decision log says why. See `plans/transparent-egress.md` for the design.
 
 Each run records proxy decisions in `sandbox.process-decisions.jsonl` in its run directory. Keep it with `SANDBOX_QEMU_KEEP_ARTIFACTS=1`, then draft a candidate allowlist from it:
 
@@ -231,6 +254,7 @@ On the host, run each agent's `--check`. It boots that agent's configuration and
 
 ```sh
 ,codex-sandbox.sh --check
+,omnigent-sandbox.sh --check
 ,claude-sandbox.sh --check
 ,llm-sandbox.sh --shell -c 'browser-smoke.mjs /workspace'
 ```
@@ -258,7 +282,7 @@ Codex state. Workspace and shared agent-state changes persist. Other guest
 disk changes are discarded.
 
 State exposure follows the chosen launcher. For example, Codex shares codex
-and orca, Claude shares claude, OpenCode shares opencode and local-opencode, and Antigravity shares agy.
+and orca, Claude shares claude, OpenCode shares opencode and local-opencode, Antigravity shares agy, and omnigent shares claude, codex, orca, pi and its workspace's omnigent state.
 The shell launcher shares no agent state unless SANDBOX_LLM_AGENTS selects it.
 This is live sharing of sandbox-specific state, not a mount of your whole
 home. Tools can read and modify all selected state. Concurrent edits and
@@ -272,6 +296,18 @@ not coordinate background work across VMs; concurrent updates to the remaining
 shared Codex files have not been validated. Remove any explicit `sqlite_home`
 setting in Codex config, which otherwise overrides this environment variable.
 
+Omnigent filters the SQLite environment variable and can link each session's
+`memories_1.sqlite` to the shared Codex folder. The guest sets
+`OMNIGENT_CODEX_PATH` to a wrapper that gives each Codex home its own SQLite
+directory on the guest disk. A session's terminal and app-server share that
+directory until the VM shuts down. Direct Codex launches keep their usual
+settings. Leave existing databases in place.
+
+To update, close the workspace's sessions and run `sh install.sh` on the
+host. No image rebuild is needed for an image that already has Omnigent.
+`,omnigent-sandbox.sh --check` starts the Codex app-server through the
+wrapper with a disposable linked database and checks that it stays unchanged.
+
 Launches use no host firewall changes or sudo, and never download or build
 an image implicitly.
 
@@ -284,12 +320,16 @@ fails with `No such file or directory` after an image update, run
 `sh install.sh` from the updated repository, then
 `,sandbox-image update --allow-downloads` to rebuild with this layout.
 
-OMP's `SQLITE_IOERR_SHMMAP` error is a separate runtime storage problem:
-its database needs WAL shared-memory mapping. The launcher now enables
-virtiofsd's `--allow-mmap` only for shared OMP state and holds an exclusive
-host lock until the VM and its state helper stop. A second OMP sandbox using
-the same state fails with a message to close the first. Other agents can
-still run concurrently. Credentials, settings and history stay in the same
+OMP's `SQLITE_IOERR_SHMMAP` error and omnigent's `disk I/O error` share
+one cause: their databases need WAL shared-memory mapping. The launcher
+enables virtiofsd's `--allow-mmap` only for shared OMP (`~/.omp`) and
+omnigent (`~/.omnigent`) state, and holds an exclusive host lock on each
+until the VM and its state helper stop. A second sandbox using the same
+state fails with a message to close the first; this covers an llm shell
+that selects omnigent, and `--check` while that workspace's omnigent VM
+runs. omnigent workspace VMs use one state folder per workspace, so they
+run side by side. Other agents, and OMP beside omnigent, can still run
+concurrently. Credentials, settings and history stay in the same
 persistent host directory; there is no temporary copy or fork.
 
 Install this runtime fix with `sh install.sh`, then run
@@ -348,6 +388,7 @@ Reinstall with `sh install.sh` after runtime changes. No image rebuild is needed
 | `SANDBOX_QEMU_IDLE_TIMEOUT` | `0` | Established proxy tunnel inactivity seconds; zero keeps idle tunnels open |
 | `SANDBOX_QEMU_CACHE_DIR` | `$XDG_CACHE_HOME/llm-sandbox/qemu` | Private disk-backed storage; defaults to `~/.cache/llm-sandbox/qemu` when XDG_CACHE_HOME is unset |
 | `SANDBOX_QEMU_KEEP_ARTIFACTS` | `0` | Set to 1 to retain diagnostics after successful runs |
+| `SANDBOX_OMNIGENT_VM` | `workspace` | `workspace`: omnigent launches in a folder share one VM; `single`: one VM per launch on the shared state |
 | `SANDBOX_MCP_PORTS` | Empty | Comma-separated host loopback MCP ports (1024–65535); combined with repeatable `--mcp-port PORT`; ignored by `--no-host-mcp` |
 
 Timeout settings accept up to 604800 seconds; the boot timeout must be positive.

@@ -34,8 +34,11 @@ AGENTS = {
 PACKAGES = [
     'git', 'ripgrep', 'nodejs', 'npm', 'curl', 'tar', 'gzip', 'unzip', 'xz', 'findutils',
     'which', 'gcc', 'make', 'python3-pip', 'strace', 'zsh', 'neovim', 'vim-enhanced', 'tree',
-    'task', 'golang', 'bubblewrap', 'caddy', 'sqlite', 'jq', 'iproute', 'openssl',
+    'task', 'golang', 'bubblewrap', 'caddy', 'sqlite', 'jq', 'iproute', 'openssl', 'tmux', 'uv',
     'perl-Digest-SHA', 'ca-certificates', 'coreutils',
+    # Terminal descriptions beyond ncurses-base's common set: Ghostty, kitty,
+    # Alacritty, foot, WezTerm. SSH sessions keep the host's TERM when known.
+    'ncurses-term',
     'alsa-lib', 'at-spi2-atk', 'at-spi2-core', 'atk', 'avahi-libs', 'cairo', 'cups-libs',
     'dbus-libs', 'expat', 'fontconfig', 'freetype', 'fribidi', 'glib2', 'graphite2', 'harfbuzz',
     'libX11', 'libXcomposite', 'libXdamage', 'libXext', 'libXfixes', 'libXi', 'libXrandr',
@@ -260,6 +263,21 @@ def install_rust(as_user, home):
     as_user(['rustup', 'component', 'add', 'rust-src'], stdin=subprocess.DEVNULL, timeout=600)
 
 
+def install_omnigent(as_user):
+    """Install omnigent, which drives the agents above through tmux.
+
+    omnigent needs Python 3.12 or newer; its docs use 3.12, not the 3.14
+    Fedora ships. Fedora's uv sets Python downloads to manual, so a bare
+    --python 3.12 finds no interpreter: fetch it into ~/.local/share/uv
+    first. Its docs advise copies, not hard links, for sandboxed sessions.
+    """
+    stage('Installing Python 3.12 for omnigent')
+    as_user(['uv', 'python', 'install', '3.12'], stdin=subprocess.DEVNULL, timeout=600)
+    stage('Installing omnigent')
+    as_user(['uv', 'tool', 'install', '--python', '3.12', '--link-mode', 'copy', 'omnigent'],
+            stdin=subprocess.DEVNULL, timeout=1200)
+
+
 def stage(name):
     print(name, flush=True)
     payload = json.dumps({'stage': name})
@@ -364,6 +382,7 @@ def main():
     stage('All agents installed')
     Path('/etc/sandbox-agents.json').write_text(json.dumps(versions, indent=2))
     install_rust(as_user, user.pw_dir)
+    install_omnigent(as_user)
     stage('Checking tool versions')
     checks, tools = tool_checks(as_user)
     failed = sorted(name for name, passed in checks.items() if not passed)

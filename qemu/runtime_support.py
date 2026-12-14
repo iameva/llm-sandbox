@@ -50,18 +50,28 @@ def private_directory(path):
         raise ValueError(f'expected a private directory owned by this user: {path}')
 
 
+def replace_file(directory, name, data, mode=0o600):
+    """Write directory/name by atomic replacement.
+
+    For directories another party can write (guest exports): the temporary
+    name is unguessable and created exclusively, and rename replaces a
+    planted symlink instead of following it.
+    """
+    fd, temporary = tempfile.mkstemp(prefix=f'.{name}.', dir=directory)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, 'wb') as output:
+            output.write(data)
+        os.replace(temporary, Path(directory)/name)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def write_size(report, size):
-    """Atomic replacement avoids following a guest-created destination symlink."""
     columns, rows = size
     if not 1 <= rows <= 10000 or not 1 <= columns <= 10000:
         return
-    fd, name = tempfile.mkstemp(prefix='.terminal-', dir=report)
-    try:
-        with os.fdopen(fd, 'w') as output:
-            json.dump({'rows': rows, 'columns': columns}, output)
-        os.replace(name, report/'terminal.json')
-    finally:
-        Path(name).unlink(missing_ok=True)
+    replace_file(report, 'terminal.json', json.dumps({'rows': rows, 'columns': columns}).encode())
 
 
 def read_report(path):

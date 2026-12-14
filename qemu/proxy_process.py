@@ -7,8 +7,11 @@ import time
 
 
 class Processes:
-    def __init__(self, base, allow_file, mode="enforce", idle_timeout=0):
+    def __init__(self, base, allow_file, mode="enforce", idle_timeout=0, preexec_fn=None):
         self.base = base
+        # A workspace VM supervisor passes die_with_parent, so a killed
+        # supervisor leaves no proxy behind.
+        self.preexec_fn = preexec_fn
         self.mode = mode
         self.idle_timeout = idle_timeout
         self.ports = {}
@@ -33,7 +36,7 @@ class Processes:
             '--idle-timeout', str(self.idle_timeout),
             '--listen', f'127.0.0.1:{self.ports[key]}',
             '--log', str(self.base/f'{key}.process-decisions.jsonl'),
-        ], stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+        ], stdin=subprocess.DEVNULL, stdout=log, stderr=log, preexec_fn=self.preexec_fn)
         self.children[key] = child
         # A port collision makes the child exit; do not accept another
         # listener as a successful startup.

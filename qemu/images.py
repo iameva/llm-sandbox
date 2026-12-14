@@ -27,6 +27,7 @@ SUPPORTED_AGENT_SETS = (AGENTS, AGENTS - {'agy'}, (AGENTS - {'agy'}) | {'gemini'
 # agy and the retired gemini both keep state in ~/.gemini.
 REQUIRED_CHECKS = {'uid_1000', 'codex_sqlite_wal', 'omp_sqlite_wal', 'one_default_route',
                    'unlisted_connect_denied', 'direct_public_tcp_blocked',
+                   'transparent_dns', 'transparent_unlisted_refused', 'transparent_listed_reached',
                    'host_alias_tcp_blocked', 'writable:/workspace',
                    'writable:/home/fedora/.pi',
                    'writable:/home/fedora/.omp',

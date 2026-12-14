@@ -96,7 +96,7 @@ The first command only checks prerequisites and creates no files. The second:
    through its dedicated proxy. No project, host credentials or shared agent
    state are exported. Only a temporary report directory is shared.
 3. Grows the copy to a 30G virtual disk, then installs the current releases
-   of Claude, Codex, Pi, OMP, OpenCode and Antigravity and the toolchain the old container
+   of Claude, Codex, Pi, OMP, OpenCode, Antigravity and omnigent and the toolchain the old container
    image carried: Rust stable with `rust-src`, Go, Node and npm, Playwright
    with Firefox, Chromium and WebKit in `/opt/ms-playwright`, the browser libraries
    (plus pinned Ubuntu 24.04 libraries WebKit needs and Fedora lacks) and
@@ -111,7 +111,7 @@ The first command only checks prerequisites and creates no files. The second:
    manifest and publishes `agents.qcow2` with mode `0400`.
 5. Boots the candidate in a disposable run with a fresh empty workspace, no
    shared agent state and an enforcing proxy. Every agent version check, every
-   tool check, a launch of both browsers and the runtime smoke checks must
+   tool check the image's build recorded, a launch of both browsers and the runtime smoke checks must
    pass, with agent versions matching the manifest. The browser screenshots
    stay in the printed boot-check directory under `workspace/browser-smoke`;
    look at them for boxes in place of symbol glyphs.

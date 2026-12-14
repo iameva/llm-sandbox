@@ -11,7 +11,7 @@ BIN="${HOME}/.local/bin"
 CONF="${HOME}/.config/llm-sandbox"
 mkdir -p "$BIN" "$CONF"
 
-for agent in agy claude codex llm opencode pi omp; do
+for agent in agy claude codex llm omnigent opencode pi omp; do
     install -m 0755 sandbox-run.sh "$BIN/,${agent}-sandbox.sh"
 done
 
@@ -45,7 +45,7 @@ install -m 0644 egress-allowlist.txt "$ALLOW"
 
 # Keep the QEMU runtime beside its dependencies; no VMs or images are built.
 mkdir -p "$CONF/qemu"
-for file in sandbox.py sandbox_guest.py network_relay.py relay_guard.py proxy_process.py guest_verify.py runtime_support.py images.py \
+for file in sandbox.py sandbox_guest.py sandbox_enter.py workspace_vm.py network_relay.py guest_egress.py relay_guard.py proxy_process.py guest_verify.py runtime_support.py images.py \
         build_image.py build_support.py provision_agents.py browser-smoke.mjs fontconfig-symbols.conf; do
     install -m 0644 "qemu/$file" "$CONF/qemu/$file"
 done

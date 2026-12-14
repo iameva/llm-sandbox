@@ -72,4 +72,4 @@ lh3.googleusercontent.com
 
 # Keep example.com unlisted: --check expects the proxy to return CONNECT
 # 403 for it in enforce mode. This checks the proxy policy, not direct egress.
-
+omni.davidlewis.dev

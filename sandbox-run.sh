@@ -38,7 +38,9 @@
 #   _IDLE_TIMEOUT, _CACHE_DIR, _KEEP_ARTIFACTS
 #                     Passed to qemu/sandbox.py; see README.
 #   SANDBOX_BATCH     1 for a noninteractive run
-#   SANDBOX_LLM_AGENTS  Agent state for ,llm-sandbox.sh, e.g. claude,codex
+#   SANDBOX_LLM_AGENTS  Agent state for ,llm-sandbox.sh, e.g. claude,codex,omnigent
+#   SANDBOX_OMNIGENT_VM workspace (default): omnigent launches in a folder
+#                     share one VM; single: one VM per launch, shared state
 #   SANDBOX_DRY_RUN   1 to print the runtime argv and exit
 
 set -euo pipefail
@@ -207,6 +209,21 @@ configure_agent() {
               "AGY_CLI_DISABLE_AUTO_UPDATE=true")
         CMD=(agy --dangerously-skip-permissions)
         ;;
+    omnigent)
+        # omnigent drives other agents through tmux, so it gets their
+        # logins: Claude, Codex and Pi. Its own config, sessions and logs
+        # live in ~/.omnigent. The image installs it under ~/.local,
+        # outside every mount here.
+        MOUNTS=()
+        claude_config_mounts
+        MOUNTS+=(
+            "codex:${HOME_IN_SANDBOX}/.config/codex"
+            "orca:${HOME_IN_SANDBOX}/.orca"
+            "pi:${HOME_IN_SANDBOX}/.pi"
+            "omnigent:${HOME_IN_SANDBOX}/.omnigent"
+        )
+        CMD=(omnigent)
+        ;;
     opencode)
         MOUNTS=(
             "opencode:${HOME_IN_SANDBOX}/.config/opencode"
@@ -223,7 +240,7 @@ configure_agent() {
         local requested="${SANDBOX_LLM_AGENTS:-}"
         if [[ -z "$requested" ]]; then
             echo "sandbox-run: llm shell started with no agent credentials." >&2
-            echo "sandbox-run: add them with SANDBOX_LLM_AGENTS=claude,codex,opencode,agy" >&2
+            echo "sandbox-run: add them with SANDBOX_LLM_AGENTS=claude,codex,opencode,agy,omnigent" >&2
         fi
         local want
         IFS=, read -ra want <<< "$requested"
@@ -243,6 +260,11 @@ configure_agent() {
                     ) ;;
                 agy)
                     MOUNTS+=("agy:${HOME_IN_SANDBOX}/.gemini") ;;
+                omnigent)
+                    # omnigent drives the agents named beside it and keeps
+                    # its config, sessions and logs in ~/.omnigent. The
+                    # image installs it under ~/.local, outside this mount.
+                    MOUNTS+=("omnigent:${HOME_IN_SANDBOX}/.omnigent") ;;
                 "") ;;
                 *) die "SANDBOX_LLM_AGENTS: unknown agent '$w'" ;;
             esac
@@ -279,6 +301,9 @@ rm -f -- "$backend_plan"
 trap - EXIT
 
 configure_agent "$AGENT"
+# Every VM reads the operator's zsh settings from a read-only export.
+# First, so each agent's own state mounts stay last.
+MOUNTS=("zsh:${HOME_IN_SANDBOX}/.config/zsh" ${MOUNTS[@]+"${MOUNTS[@]}"})
 BACKEND_ASSETS=()
 for ((i=0; i<${#backend_records[@]}; i+=2)); do
     value="${backend_records[i+1]}"
@@ -297,6 +322,13 @@ for ((i=0; i<${#backend_records[@]}; i+=2)); do
 done
 unset backend_records value
 
+# A bare omnigent starts its background host and returns, which would end
+# the VM at once. With no arguments, run the default agent; any arguments,
+# such as "claude" or "run --harness codex", pass through instead.
+if [[ "$AGENT" == "omnigent" && $# -eq 0 ]]; then
+    CMD+=(run)
+fi
+
 # Everything below appends to ENVS, so it must stay after
 # configure_agent — that function assigns ENVS wholesale for some agents
 # and would discard anything set earlier.
@@ -304,6 +336,8 @@ unset backend_records value
 # Applies to every agent: drops telemetry and update-check traffic, which
 # keeps the egress allowlist short.
 ENVS+=("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1")
+# omnigent sends usage analytics unless told not to.
+ENVS+=("OMNIGENT_ANALYTICS=0")
 ENVS+=("CLAUDE_CONFIG_DIR=${HOME_IN_SANDBOX}/.claude")
 
 # ---------------------------------------------------------------------
@@ -340,24 +374,58 @@ if [[ -z "$qemu_disk" ]]; then
     qemu_disk=$(python3 "${qemu_runner%/*}/images.py" --config "$qemu_config" path) || exit 1
 fi
 qemu_allow="${SANDBOX_ALLOW_FILE:-$ROOT/egress-allowlist.txt}"
-qargv=(python3 "$qemu_runner" --disk "$qemu_disk"
-       --workspace "$PWD" --allow-file "$qemu_allow")
-[[ "${SANDBOX_BATCH:-0}" != "1" ]] || qargv+=(--batch)
+
+# omnigent: one VM per workspace, which every later launch in the folder or
+# below it joins as another SSH session (qemu/workspace_vm.py). Each
+# workspace has its own omnigent state, so different workspaces run at once.
+# SANDBOX_OMNIGENT_VM=single keeps the old way: one VM per launch, on the
+# shared state, one at a time.
+OMNIGENT_VM=""
+if [[ "$AGENT" == "omnigent" ]]; then
+    OMNIGENT_VM="${SANDBOX_OMNIGENT_VM:-workspace}"
+    case "$OMNIGENT_VM" in
+        workspace|single) ;;
+        *) die "SANDBOX_OMNIGENT_VM must be workspace or single" ;;
+    esac
+fi
+OMNIGENT_STATE_TARGET="${HOME_IN_SANDBOX}/.omnigent"
+
+runtime=(--disk "$qemu_disk" --allow-file "$qemu_allow")
+[[ "${SANDBOX_BATCH:-0}" != "1" ]] || runtime+=(--batch)
 for setting in MEMORY_MIB CPUS BOOT_TIMEOUT BATCH_TIMEOUT IDLE_TIMEOUT CACHE_DIR; do
     variable="SANDBOX_QEMU_$setting"
     value="${!variable:-}"
     option="${setting,,}"
-    [[ -z "$value" ]] || qargv+=("--${option//_/-}" "$value")
+    [[ -z "$value" ]] || runtime+=("--${option//_/-}" "$value")
 done
-[[ "${SANDBOX_QEMU_KEEP_ARTIFACTS:-0}" != "1" ]] || qargv+=(--keep-artifacts)
-for port in "${MCP_PORTS[@]}"; do qargv+=(--mcp-port "$port"); done
+[[ "${SANDBOX_QEMU_KEEP_ARTIFACTS:-0}" != "1" ]] || runtime+=(--keep-artifacts)
+for port in "${MCP_PORTS[@]}"; do runtime+=(--mcp-port "$port"); done
 for m in ${MOUNTS[@]+"${MOUNTS[@]}"}; do
-    qargv+=(--mount "$ROOT/${m%%:*}:${m#*:}")
+    # In workspace mode, workspace_vm.py mounts the workspace's own state here.
+    [[ "$OMNIGENT_VM" == "workspace" && "${m#*:}" == "$OMNIGENT_STATE_TARGET" ]] && continue
+    runtime+=(--mount "$ROOT/${m%%:*}:${m#*:}")
 done
-for e in "${ENVS[@]}"; do qargv+=(--env "$e"); done
-for asset in ${BACKEND_ASSETS[@]+"${BACKEND_ASSETS[@]}"}; do qargv+=(--asset "$asset"); done
-[[ "$VERIFY" != "1" ]] || qargv+=(--verify)
-qargv+=(--command "${CMD[@]}" "$@")
+for e in "${ENVS[@]}"; do runtime+=(--env "$e"); done
+for asset in ${BACKEND_ASSETS[@]+"${BACKEND_ASSETS[@]}"}; do runtime+=(--asset "$asset"); done
+[[ "$VERIFY" != "1" ]] || runtime+=(--verify)
+
+if [[ "$OMNIGENT_VM" == "workspace" ]]; then
+    # --check and batch runs boot their own VM for one command, on the same
+    # state and host name as the workspace VM.
+    action=attach
+    [[ "$VERIFY" == "1" || "${SANDBOX_BATCH:-0}" == "1" ]] && action=once
+    qargv=(python3 "${qemu_runner%/*}/workspace_vm.py" "$action" --cwd "$PWD"
+           --state-root "$ROOT/omnigent-workspaces" --shared-state "$ROOT/omnigent"
+           --state-target "$OMNIGENT_STATE_TARGET" --
+           "${runtime[@]}" --command "${CMD[@]}" "$@")
+else
+    qargv=(python3 "$qemu_runner" --workspace "$PWD" "${runtime[@]}")
+    # omnigent labels each session with the folder it starts in, and that is
+    # /workspace in every VM. Start it in /work/<host folder name>, a second
+    # view of the same project, so sessions name their project.
+    [[ "$OMNIGENT_VM" != "single" ]] || qargv+=(--project-name "${PWD##*/}")
+    qargv+=(--command "${CMD[@]}" "$@")
+fi
 if [[ "$DRY_RUN" == "1" ]]; then
     printf '%q ' "${qargv[@]}"
     printf '\n'

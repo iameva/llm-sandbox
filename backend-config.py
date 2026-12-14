@@ -23,7 +23,7 @@ DEFAULTS = {
 }
 FIELDS = {"provider", "auth", "model", "fast_model", "key_env", "key_file",
           "base_url", "anthropic_base_url", "harnesses"}
-HARNESSES = {"claude", "codex", "pi", "omp", "opencode", "agy", "llm"}
+HARNESSES = {"claude", "codex", "pi", "omp", "opencode", "agy", "omnigent", "llm"}
 # Removed harnesses. install.sh keeps a user's backends.json, and the old
 # example file set an aider default, so its key must not block every launch.
 RETIRED_HARNESSES = {"aider"}
@@ -119,6 +119,10 @@ def plan(harness, name, profile, dry_run=False, model_explicit=False):
     # It keeps its own Google login and model choice in the mounted ~/.gemini.
     if harness == "agy" and (name or model):
         raise ValueError("agy takes no --backend or --model; choose its model inside agy")
+    # omnigent picks a harness and model for each agent it runs; a profile
+    # would map to flags that only the harness, not omnigent, accepts.
+    if harness == "omnigent" and (name or model):
+        raise ValueError("omnigent takes no --backend or --model; choose them inside omnigent")
     if not name:
         if model:
             if harness == "llm":

@@ -60,7 +60,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn('guest_verify.py', SEED_FILES)
 
     def test_recipe_keeps_container_parity(self):
-        for package in ('zsh', 'golang', 'caddy', 'gtk3', 'gtk4', 'nss', 'mesa-libgbm',
+        for package in ('zsh', 'tmux', 'uv', 'golang', 'caddy', 'gtk3', 'gtk4', 'nss', 'mesa-libgbm',
                         'google-noto-sans-symbols-2-fonts', 'google-noto-color-emoji-fonts'):
             self.assertIn(package, PACKAGES)
         self.assertEqual(len(PACKAGES), len(set(PACKAGES)))
