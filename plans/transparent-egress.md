@@ -1,7 +1,7 @@
 # Transparent egress
 
 Status: built 2026-12-14; the four in-sandbox commands of "Local test" passed
-on the host the same day. `--check` and `,omnigent-sandbox.sh claude` not yet
+on the host the same day. `--check` and `,omni claude` not yet
 reported.
 
 ## Problem
@@ -112,4 +112,4 @@ curl --noproxy '*' -sS https://example.org/
 curl --noproxy '*' -sS --max-time 5 https://1.1.1.1/
 ```
 
-Then `,llm-sandbox.sh --check` and `,omnigent-sandbox.sh claude`.
+Then `,llm-sandbox.sh --check` and `,omni claude`.

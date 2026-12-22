@@ -413,6 +413,18 @@ class RuntimeTests(unittest.TestCase):
             fcntl.flock(client, fcntl.LOCK_SH)
             vsock_fd = os.open(os.devnull, os.O_RDONLY)
             seen = {}
+            now = 0
+
+            def advance(seconds):
+                nonlocal now
+                if 'report' in seen:
+                    stop = seen['report']/'stop'
+                    if stop.exists() and not stop.is_symlink():
+                        seen.setdefault('stop_time', now)
+                now += 1
+                if now > 15:
+                    raise AssertionError('supervisor did not shut down after the grace period')
+
             class Child:
                 returncode = None
                 def poll(self):
@@ -435,14 +447,16 @@ class RuntimeTests(unittest.TestCase):
                     self.polls += 1
                     if self.polls == 3:
                         seen['vm.json'] = json.loads((run/'vm.json').read_text())
+                        seen['release_time'] = now
                         del seen['client']
                         os.close(client)
                     return None
             class Proxy:
                 ports = {'sandbox': 1234}
                 children = {'sandbox': Child()}
-                def __init__(self, *args, **kwargs):
-                    pass
+                def __init__(self, base, allow_file, **kwargs):
+                    self.allow = base/'process-allowlist.txt'
+                    self.allow.write_text(allow_file.read_text())
                 def start(self, key):
                     pass
                 def close(self):
@@ -469,6 +483,8 @@ class RuntimeTests(unittest.TestCase):
                 drive = argv[argv.index('-drive')+1].split('file=', 1)[1].split(',')[0]
                 seen['report'] = Path(drive).parent/'report'
                 (seen['report']/'ready').write_text('ready')
+                (seen['report']/'omnigent-status.json').write_text(json.dumps(
+                    dict(timestamp=time.time(), activity='idle', tasks=0)))
                 # A hostile guest plants a link where the stop request goes.
                 (seen['report']/'stop.link').symlink_to(host_file)
                 return QemuChild()
@@ -482,6 +498,9 @@ class RuntimeTests(unittest.TestCase):
                                           '--serve', str(run), '--status-fd', str(status_write),
                                           '--mount', f"{root/'zsh'}:/home/fedora/.config/zsh",
                                           '--hostname', 'listo', '--project-name', 'listo']), \
+                 patch.dict(os.environ, SANDBOX_OMNIGENT_GRACE='5', SANDBOX_OMNIGENT_MAX_UNATTENDED='10'), \
+                 patch.object(time, 'monotonic', side_effect=lambda: now), \
+                 patch.object(time, 'sleep', side_effect=advance), \
                  patch.object(sandbox, 'disk_cache', side_effect=lambda path: path), \
                  patch.object(sandbox.shutil, 'which', side_effect=lambda name: '/fake/'+name), \
                  patch.object(sandbox.os, 'access', return_value=True), \
@@ -502,7 +521,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue(seen['session']['mounts'][0]['readonly'])
             self.assertTrue((root/'zsh'/'.zshrc').is_file())
             self.assertEqual(seen['session']['workdir'], '/work/listo')
-            for name in ('sandbox_enter.py', 'ssh_client.pub', 'ssh_host_ed25519'):
+            for name in ('sandbox_enter.py', 'omnigent_claude.py', 'omnigent_status.py', 'ssh_client.pub', 'ssh_host_ed25519'):
                 self.assertIn(name, seen['seed_files'])
             self.assertIn(f'vhost-vsock-pci,guest-cid=4242,vhostfd={vsock_fd}', seen['qemu'])
             self.assertIn(vsock_fd, seen['qemu_kwargs']['pass_fds'])
@@ -510,6 +529,9 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(seen['vm.json']['cid'], 4242)
             # No stop request while a client held its shared lock.
             self.assertTrue(seen['stop_after_release'])
+            self.assertEqual(seen['stop_time'] - seen['release_time'], 5)
+            self.assertFalse((run/'control.sock').exists())
+            self.assertTrue((run/'settings.json').is_file())
             self.assertEqual(host_file.read_text(), 'host data')
             self.assertFalse((run/'vm.json').exists())
             # The supervisor lock is free again once it has exited.

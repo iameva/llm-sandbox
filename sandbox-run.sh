@@ -41,6 +41,7 @@
 #   SANDBOX_LLM_AGENTS  Agent state for ,llm-sandbox.sh, e.g. claude,codex,omnigent
 #   SANDBOX_OMNIGENT_VM workspace (default): omnigent launches in a folder
 #                     share one VM; single: one VM per launch, shared state
+#   SANDBOX_OMNIGENT_EXTRAS  Optional additional logins: agy,opencode
 #   SANDBOX_DRY_RUN   1 to print the runtime argv and exit
 
 set -euo pipefail
@@ -172,6 +173,32 @@ claude_config_mounts() {
     fi
 }
 
+opencode_mounts() {
+    MOUNTS+=(
+        "opencode:${HOME_IN_SANDBOX}/.config/opencode"
+        "local-opencode:${HOME_IN_SANDBOX}/.local/share/opencode"
+    )
+}
+
+agy_mounts() {
+    MOUNTS+=("agy:${HOME_IN_SANDBOX}/.gemini")
+}
+
+omnigent_extras() {
+    local extras="${SANDBOX_OMNIGENT_EXTRAS:-}"
+    [[ -n "$extras" ]] || return 0
+    [[ "$extras" =~ ^(agy|opencode)(,(agy|opencode))*$ ]] ||
+        die "SANDBOX_OMNIGENT_EXTRAS accepts agy and opencode, comma-separated"
+    if [[ ",$extras," == *,agy,* ]]; then
+        agy_mounts
+        ENVS+=("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    fi
+    if [[ ",$extras," == *,opencode,* ]]; then
+        opencode_mounts
+        ENVS+=("TODO_USER=${TODO_USER:-${USER:-fedora}}")
+    fi
+}
+
 configure_agent() {
     case "$1" in
     claude)
@@ -200,7 +227,7 @@ configure_agent() {
     agy)
         # Antigravity keeps its state in ~/.gemini/antigravity-cli. The
         # image installs agy at ~/.local/bin, so this mount cannot hide it.
-        MOUNTS=("agy:${HOME_IN_SANDBOX}/.gemini")
+        agy_mounts
         # The VM has no keyring service. Third-party reports say agy stores
         # its login in a file and offers a paste-the-code login when it
         # sees SSH_CONNECTION; neither has been tried in this VM.
@@ -222,13 +249,11 @@ configure_agent() {
             "pi:${HOME_IN_SANDBOX}/.pi"
             "omnigent:${HOME_IN_SANDBOX}/.omnigent"
         )
+        omnigent_extras
         CMD=(omnigent)
         ;;
     opencode)
-        MOUNTS=(
-            "opencode:${HOME_IN_SANDBOX}/.config/opencode"
-            "local-opencode:${HOME_IN_SANDBOX}/.local/share/opencode"
-        )
+        opencode_mounts
         ENVS=("TODO_USER=${TODO_USER:-${USER:-fedora}}")
         CMD=(opencode)
         ;;
@@ -254,12 +279,9 @@ configure_agent() {
                         "orca:${HOME_IN_SANDBOX}/.orca"
                     ) ;;
                 opencode)
-                    MOUNTS+=(
-                        "opencode:${HOME_IN_SANDBOX}/.config/opencode"
-                        "local-opencode:${HOME_IN_SANDBOX}/.local/share/opencode"
-                    ) ;;
+                    opencode_mounts ;;
                 agy)
-                    MOUNTS+=("agy:${HOME_IN_SANDBOX}/.gemini") ;;
+                    agy_mounts ;;
                 omnigent)
                     # omnigent drives the agents named beside it and keeps
                     # its config, sessions and logs in ~/.omnigent. The

@@ -196,6 +196,9 @@ def setup_ssh(user, seed=Path('/mnt/seed')):
     ENTER.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
     shutil.copyfile(seed/'sandbox_enter.py', ENTER)
     ENTER.chmod(0o755)
+    claude = ENTER.with_name('omnigent-claude')
+    shutil.copyfile(seed/'omnigent_claude.py', claude)
+    claude.chmod(0o755)
     units = Path('/etc/systemd/system')
     (units/'llm-sandbox-ssh.socket').write_text(SSH_SOCKET_UNIT)
     (units/'llm-sandbox-ssh@.service').write_text(SSH_SERVICE_UNIT.format(ssh_dir=SSH_DIR))
@@ -215,6 +218,16 @@ def write_session(environment, workdir, target=None):
     with os.fdopen(descriptor, 'w') as output:
         json.dump({'environment': environment, 'workdir': str(workdir)}, output)
     partial.rename(target)
+
+
+def project_folder(root, relative):
+    path = Path(relative)
+    if path.is_absolute() or '..' in path.parts:
+        raise ValueError('project folder must be relative to the workspace')
+    directory = (root/path).resolve(strict=True)
+    if not directory.is_relative_to(root) or not directory.is_dir():
+        raise ValueError('project folder must be inside the workspace')
+    return directory
 
 
 def session():
@@ -267,6 +280,8 @@ def session():
     os.setuid(user.pw_uid)
     for relative in ('.config/codex', '.claude'):
         (Path(user.pw_dir)/relative).mkdir(mode=0o700, parents=True, exist_ok=True)
+    if config.get('project_relative'):
+        workdir = project_folder(workdir, config['project_relative'])
     os.chdir(workdir)
     environment = {
         **config.get('environment', {}),
@@ -304,7 +319,11 @@ def session():
             if failed:
                 raise RuntimeError('shared state does not support SQLite WAL mapping ('+', '.join(failed)+'); '
                                    'update the host launcher and virtiofsd')
+            from omnigent_status import start
+            if config.get('mcp_ports'):
+                environment['OMNIGENT_CLAUDE_PATH'] = str(ENTER.with_name('omnigent-claude'))
             write_session(environment, workdir)
+            forwards.callback(start(environment, mounts))
             Path('/mnt/report/ready').write_text('ready')
             print(f'\nWorkspace VM ready. {workdir} is the writable host directory. '
                   'Sessions arrive over SSH; this console takes no input.\n', flush=True)

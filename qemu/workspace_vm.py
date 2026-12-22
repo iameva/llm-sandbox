@@ -1,13 +1,13 @@
 """One omnigent VM per workspace; every launch in it is an SSH session.
 
 The first launch in a folder starts a supervisor (sandbox.py --serve), which
-boots the VM and powers it off once its last session ends. A launch in a
-subfolder joins the root-most running VM above it. Each workspace keeps its
-own omnigent state folder, seeded with the newest omnigent login.
+boots the VM and manages shutdown after the last local terminal closes.
+Launches in one Git worktree use the same root, regardless of launch order.
+Each workspace keeps its own state, seeded from shared personal defaults.
 
 Locks in each run folder (flock):
   supervisor.lock  held exclusively by the supervisor and its QEMU
-  start.lock       held by a client while it looks for or starts a supervisor
+  start.lock       serializes client joins and supervisor shutdown checks
   clients.lock     shared by every client for the life of its session; the
                    supervisor's exclusive lock on it means the last one left
 """
@@ -28,8 +28,10 @@ import sys
 
 try:
     from .runtime_support import private_directory, replace_file
+    from .workspace_control import ShutdownTimer
 except ImportError:
     from runtime_support import private_directory, replace_file
+    from workspace_control import ShutdownTimer
 
 SLUG_LENGTH = 40
 SUPERVISORS = []
@@ -95,35 +97,124 @@ def running_vm(vm_cache, root):
     return None
 
 
+def fixed_root(cwd):
+    """An explicit root or the nearest Git worktree, independent of running VMs."""
+    override = os.environ.get('SANDBOX_OMNIGENT_ROOT')
+    if override:
+        root = Path(override).expanduser().resolve(strict=True)
+        if not root.is_dir() or not cwd.is_relative_to(root):
+            raise ValueError('SANDBOX_OMNIGENT_ROOT must be the current directory or an ancestor')
+        return root
+    # Worktrees and submodules have a .git file. Never follow its pointer
+    # to add a second writable export or run project commands on the host.
+    for candidate in [cwd, *cwd.parents]:
+        marker = candidate/'.git'
+        if marker.is_dir() or marker.is_file():
+            return candidate
+    return None
+
+
 def find_root(cwd, vm_cache):
-    """The root-most folder at or above cwd with a running VM, else cwd."""
+    root = fixed_root(cwd)
+    if root:
+        return root
     for candidate in [*reversed(cwd.parents), cwd]:
         if running_vm(vm_cache, candidate):
             return candidate
     return cwd
 
 
+def check_workspace(cwd, root, vm_cache, state_root):
+    """Explain changes to writable scope, state selection and linked Git metadata."""
+    if cwd != root:
+        print(f'Omnigent writable workspace: {root}', file=sys.stderr)
+        for folder in [cwd, *cwd.parents]:
+            if folder == root:
+                break
+            old = state_root/workspace_key(folder)
+            if old.is_dir():
+                print(f'Previous Omnigent state at {old}. To reopen it, use '
+                      f'SANDBOX_OMNIGENT_ROOT={shlex.quote(str(folder))} ,omni', file=sys.stderr)
+    for folder in [cwd, *cwd.parents]:
+        marker = folder/'.git'
+        if marker.is_file():
+            print(f'Git metadata referenced by {marker} may be unavailable inside the VM. '
+                  'Only the workspace is exported for this project.', file=sys.stderr)
+            break
+        if folder == root:
+            break
+    # Older supervisors keyed state by the first launch folder. Do not
+    # silently create an overlapping VM during an upgrade.
+    for record in vm_cache.glob('*/launch.json'):
+        launch = read_json(record)
+        if not isinstance(launch, dict) or not isinstance(launch.get('root'), str):
+            continue
+        other = Path(launch['root'])
+        if other == root or not (root.is_relative_to(other) or other.is_relative_to(root)):
+            continue
+        if not (record.parent/'settings.json').exists() and running_vm(vm_cache, other):
+            raise RuntimeError(f'An older workspace VM is running in {other}. '
+                               'Close its terminals before opening this workspace.')
+
+
+def effective_settings(args, disk, allow_file, mounts):
+    """Compare resolved inputs, including the exact allowlist the proxy reads."""
+    timer = ShutdownTimer()
+    info = disk.stat()
+    return {
+        'MCP ports': sorted(set(args.mcp_port)),
+        'allowlist': hashlib.sha256(allow_file.read_text().encode()).hexdigest(),
+        'mounts': {mount['target']: mount['source'] for mount in mounts},
+        'image': [str(disk), info.st_dev, info.st_ino, info.st_mtime_ns],
+        'CPUs': args.cpus,
+        'memory (MiB)': args.memory_mib,
+        'proxy idle timeout': args.idle_timeout,
+        'grace (seconds)': timer.grace,
+        'unattended limit (seconds)': timer.maximum,
+    }
+
+
+def record_settings(args, disk, snapshot, mounts):
+    write_json(args.serve/'settings.json', effective_settings(args, disk, snapshot, mounts))
+
+
+def check_settings(run, root, runtime_args, state_mount):
+    """Reject changes in access. Other settings can wait for a restart."""
+    try:
+        from .sandbox import argument_parser, launch_settings
+    except ImportError:
+        from sandbox import argument_parser, launch_settings
+    args = argument_parser().parse_args([*runtime_args, '--workspace', str(root), '--mount', state_mount])
+    mounts = launch_settings(args.mount, [], [], [])['mounts']
+    requested = effective_settings(args, args.disk.resolve(strict=True), args.allow_file, mounts)
+    active = read_json(run/'settings.json')
+    if not isinstance(active, dict) or not active:
+        raise RuntimeError('Cannot verify permissions for this running VM. Close it before joining.')
+    changes = []
+    for name, value in requested.items():
+        current = active.get(name)
+        if current == value:
+            continue
+        if name == 'mounts':
+            if isinstance(current, dict):
+                changed = sorted(key for key in current.keys() | value.keys() if current.get(key) != value.get(key))
+                changes.append('state mounts differ at ' + ', '.join(changed))
+            else:
+                changes.append('cannot verify state mounts')
+        elif name == 'allowlist':
+            changes.append('allowlist contents differ')
+        elif name == 'MCP ports':
+            changes.append(f'MCP ports in use {current}, requested {value}')
+        else:
+            print(f'workspace VM: {name} in use {current}, requested {value}. '
+                  'Use ,omni restart to apply changes.', file=sys.stderr)
+    if changes:
+        raise RuntimeError('. '.join(changes) + '. Refusing to join. Use ,omni restart when idle.')
+
+
 # ---------------------------------------------------------------------
 # Omnigent state
 # ---------------------------------------------------------------------
-
-def strip_host_block(text):
-    """Drop the top-level host: block, the shape yaml.safe_dump writes.
-
-    omnigent then makes a new host id and takes the VM hostname as its name.
-    """
-    kept = []
-    skipping = False
-    for line in text.splitlines(keepends=True):
-        if re.match(r'host:(\s|$)', line):
-            skipping = True
-            continue
-        if skipping and (line[:1] in (' ', '\t', '-') or not line.strip()):
-            continue
-        skipping = False
-        kept.append(line)
-    return ''.join(kept)
-
 
 def read_regular(path, limit=1024*1024):
     """Read a regular file, never through a symlink.
@@ -141,56 +232,79 @@ def read_regular(path, limit=1024*1024):
     return data
 
 
-def newest_login(folders):
-    """The folder whose auth_tokens.json changed last, or None. Symlinks do not count."""
-    best = None
-    for folder in folders:
-        try:
-            info = (folder/'auth_tokens.json').lstat()
-        except OSError:
-            continue
-        if folder.is_symlink() or not stat.S_ISREG(info.st_mode):
-            continue
-        if best is None or info.st_mtime > best[0]:
-            best = (info.st_mtime, folder)
-    return best[1] if best else None
+def personal_defaults(source):
+    """Select simple defaults, leaving identity and provider secrets behind."""
+    try:
+        data = read_regular(source/'config.yaml')
+    except FileNotFoundError:
+        return None
+    try:
+        import yaml
+    except ImportError:
+        raise ValueError('install PyYAML for Python 3 to copy Omnigent defaults') from None
+    try:
+        config = yaml.safe_load(data) or {}
+    except (yaml.YAMLError, RecursionError):
+        raise ValueError('cannot parse Omnigent config.yaml') from None
+    if not isinstance(config, dict):
+        raise ValueError('expected a mapping in Omnigent config.yaml')
+    selected = {key: config[key] for key in ('server', 'default_agent', 'model')
+                if isinstance(config.get(key), str)}
+    harness = config.get('harness')
+    if isinstance(harness, dict):
+        harness = harness.get('default')
+    if isinstance(harness, str):
+        selected['harness'] = {'default': harness}
+    return yaml.safe_dump(selected).encode() if selected else None
 
 
-def prepare_state(root, state_root, shared):
-    """Make this workspace's omnigent folder; seed it if omnigent has not set it up."""
-    state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    state = state_root/workspace_key(root)
-    private_directory(state)
-    if (state/'config.yaml').exists():
-        return state
-    # The sandbox holds this same lock while a VM uses the folder.
-    fd = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+def seed_defaults(source, target, *, importing=False):
+    """Copy defaults once. Never overwrite a workspace's own login."""
+    if source.is_symlink():
+        raise ValueError('the login source must not be a symlink')
+    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return state  # In use; whoever holds it has a working folder.
-        others = [shared, *(path for path in state_root.iterdir() if path != state and path.is_dir())]
-        try:
-            source = newest_login(others)
-            if source is None:
-                print('omnigent: no login found to copy; log in inside the VM once.', file=sys.stderr)
-                return state
-            tokens = read_regular(source/'auth_tokens.json')
+            if importing:
+                raise RuntimeError('shared Omnigent state is in use') from None
+            return
+        config = target/'config.yaml'
+        tokens = target/'auth_tokens.json'
+        if not importing and (config.exists() or config.is_symlink()):
+            return
+        has_login = tokens.exists() and not tokens.is_symlink()
+        if importing and (has_login or tokens.is_symlink()):
+            raise RuntimeError('shared login already exists. Sign in again using single mode to replace it.')
+        defaults = personal_defaults(source) if not config.exists() else None
+        if not has_login:
             try:
-                config = read_regular(source/'config.yaml').decode()
+                data = read_regular(source/'auth_tokens.json')
             except FileNotFoundError:
-                config = None
-            replace_file(state, 'auth_tokens.json', tokens)
-            if config is not None:
-                # Last, so a folder seeded part-way seeds again next time.
-                replace_file(state, 'config.yaml', strip_host_block(config).encode())
-            print(f'omnigent: copied the login from {source}', file=sys.stderr)
-        except (OSError, ValueError, UnicodeDecodeError) as exc:
-            print(f'omnigent: could not copy a login ({exc}); log in inside the VM once.', file=sys.stderr)
-        return state
+                if importing:
+                    raise RuntimeError(f'no login found in {source}') from None
+                print('omnigent: no shared login. Sign in here, then use ,omni import-login . '
+                      'on the host to seed future projects.', file=sys.stderr)
+            else:
+                replace_file(target, 'auth_tokens.json', data)
+                print(f'omnigent: copied the login from {source}', file=sys.stderr)
+        if defaults:
+            replace_file(target, 'config.yaml', defaults)
     finally:
         os.close(fd)
+
+
+def prepare_state(root, state_root, shared):
+    """Use the shared folder as the only source for new workspaces."""
+    state_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    state = state_root/workspace_key(root)
+    private_directory(state)
+    try:
+        seed_defaults(shared, state)
+    except (OSError, ValueError) as exc:
+        print(f'omnigent: could not copy defaults ({exc}). Log in inside the VM.', file=sys.stderr)
+    return state
 
 
 # ---------------------------------------------------------------------
@@ -216,7 +330,9 @@ def ssh_argv(run, cid, relative, command, tty, ssh='ssh'):
 
 def start_supervisor(run, root, runtime_args, state_mount, sandbox):
     """Start sandbox.py --serve for root and wait for its ready or error line."""
-    write_json(run/'launch.json', {'root': str(root), 'runtime_args': runtime_args})
+    # Keep environment values and credentials out of the launch record.
+    disk = runtime_args.index('--disk')
+    write_json(run/'launch.json', {'root': str(root), 'runtime_args': runtime_args[disk:disk+2]})
     read_end, write_end = os.pipe()
     argv = [sys.executable, str(sandbox), *runtime_args,
             '--serve', str(run), '--status-fd', str(write_end),
@@ -239,7 +355,7 @@ def start_supervisor(run, root, runtime_args, state_mount, sandbox):
         raise RuntimeError(f'{reason}\n--- {run}/supervisor.log (end) ---\n{tail}')
 
 
-def acquire_vm(cwd, vm_cache, start):
+def acquire_vm(cwd, vm_cache, start, validate=None):
     """Find or start the VM for cwd. Returns (root, run, clients lock fd).
 
     start(run, root) starts a supervisor for root and returns when it is ready.
@@ -276,12 +392,16 @@ def acquire_vm(cwd, vm_cache, start):
                     raise RuntimeError(f'{run} belongs to a VM for {recorded}, not {root}; '
                                        'end that VM, or remove the folder once it has stopped')
             else:
-                if root != cwd:
+                if root != cwd and root != fixed_root(cwd):
                     # The VM above stopped after the search; search again.
                     os.close(clients)
                     clients = None
                     continue
                 start(run, root)
+            # Keep start.lock until access checks pass. A rejected join must
+            # not reset the unattended timer.
+            if validate:
+                validate(run, root)
             result, clients = (root, run, clients), None
             return result
         finally:
@@ -320,17 +440,20 @@ def attach(args, runtime_args, command):
     if not ssh:
         raise RuntimeError('a workspace VM needs ssh on the host')
 
+    state_root = Path(args.state_root).expanduser()
+    check_workspace(cwd, find_root(cwd, vm_cache), vm_cache, state_root)
+
     def start(run, root):
-        state = prepare_state(root, Path(args.state_root).expanduser(), Path(args.shared_state).expanduser())
+        state = prepare_state(root, state_root, Path(args.shared_state).expanduser())
         print(f'Starting the omnigent VM for {root}…', file=sys.stderr, flush=True)
         start_supervisor(run, root, runtime_args, f'{state}:{args.state_target}', sandbox)
 
-    root, run, clients = acquire_vm(cwd, vm_cache, start)
+    def validate(run, root):
+        state = state_root/workspace_key(root)
+        check_settings(run, root, runtime_args, f'{state}:{args.state_target}')
+
+    root, run, clients = acquire_vm(cwd, vm_cache, start, validate)
     try:
-        launch = read_json(run/'launch.json') or {}
-        if launch.get('runtime_args') != runtime_args:
-            print('workspace VM: this launch asks for other VM settings than the running VM uses; '
-                  'end its sessions to apply them.', file=sys.stderr)
         if root != cwd:
             print(f'Joining the omnigent VM for {root}.', file=sys.stderr, flush=True)
         return run_session(run, root, cwd, command, ssh)
@@ -340,12 +463,18 @@ def attach(args, runtime_args, command):
 
 def once(args, runtime_args, command):
     """One VM for one command (--check, batch), on this workspace's state."""
-    root = Path(args.cwd).resolve(strict=True)
+    cwd = Path(args.cwd).resolve(strict=True)
+    vm_cache = Path(args.vm_cache).expanduser().resolve()
+    root = find_root(cwd, vm_cache)
+    check_workspace(cwd, root, vm_cache, Path(args.state_root).expanduser())
     state = prepare_state(root, Path(args.state_root).expanduser(), Path(args.shared_state).expanduser())
     sandbox = Path(args.sandbox or Path(__file__).with_name('sandbox.py'))
     argv = [sys.executable, str(sandbox), *runtime_args,
             '--workspace', str(root), '--project-name', root.name, '--hostname', slug(root.name),
-            '--mount', f'{state}:{args.state_target}', '--command', *command]
+            '--mount', f'{state}:{args.state_target}']
+    if cwd != root:
+        argv.extend(['--project-relative', str(cwd.relative_to(root))])
+    argv.extend(['--command', *command])
     os.execv(argv[0], argv)
 
 
@@ -371,8 +500,7 @@ def main(argv=None):
         sub.add_argument('--shared-state', required=True, help='the shared omnigent folder, a login source')
         sub.add_argument('--state-target', required=True, help='guest path of the omnigent folder')
         sub.add_argument('--sandbox', help='path of sandbox.py')
-        if name == 'attach':
-            sub.add_argument('--vm-cache', default=str(cache))
+        sub.add_argument('--vm-cache', default=str(cache))
     proxy = commands.add_parser('ssh-proxy')
     proxy.add_argument('cid', type=int)
     # attach and once: OPTIONS -- SANDBOX.PY OPTIONS --command ARGV...

@@ -23,6 +23,7 @@ import termios
 import time
 
 try:
+    from .workspace_control import ShutdownTimer, WorkspaceControl
     from .sandbox_guest import ZSH_SETTINGS, seed_zshrc
     from .proxy_process import Processes
     from .network_relay import MCP_ADDRESS
@@ -31,6 +32,7 @@ try:
     from .runtime_support import (bounded_integer, disk_cache, private_directory, replace_file,
                                   write_size, read_report, finish_artifacts, prune_artifacts, validate_base_image)
 except ImportError:
+    from workspace_control import ShutdownTimer, WorkspaceControl
     from sandbox_guest import ZSH_SETTINGS, seed_zshrc
     from proxy_process import Processes
     from network_relay import MCP_ADDRESS
@@ -298,7 +300,7 @@ def check_state_support(virtiofsd, mounts):
         raise ValueError(f'{name} requires virtiofsd with --allow-mmap support. Update host virtiofsd.')
 
 
-def main():
+def argument_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--disk', type=Path, required=True, help='previously verified Fedora qcow2')
     parser.add_argument('--workspace', type=Path, required=True, help='existing directory; guest writes persist here')
@@ -314,12 +316,13 @@ def main():
     parser.add_argument('--batch', action='store_true', help='noninteractive command; console goes to the run log')
     parser.add_argument('--serve', type=Path, metavar='RUN_DIR',
                         help='run as a workspace VM supervisor: take SSH sessions over vsock and power off '
-                             'once no client holds RUN_DIR/clients.lock')
+                             'after the last local client leaves and the grace period expires')
     parser.add_argument('--status-fd', type=int,
                         help='with --serve: write "ready" or "error: ..." to this descriptor')
     parser.add_argument('--hostname', type=valid_hostname, help='guest hostname (default sandbox)')
     parser.add_argument('--project-name',
                         help='also show the workspace at /work/NAME in the guest and start the command there')
+    parser.add_argument('--project-relative', type=Path, help='start a one-off command below /work/NAME')
     parser.add_argument('--verify', action='store_true', help='check this launch configuration inside the guest')
     parser.add_argument('--verify-image', action='store_true',
                         help='also check installed agents, tools and browsers (writes screenshots to the workspace)')
@@ -338,6 +341,11 @@ def main():
     parser.add_argument('--cache-dir', type=Path,
                         default=Path(os.environ.get('XDG_CACHE_HOME', str(Path.home()/'.cache')))/'llm-sandbox/qemu')
     parser.add_argument('--keep-artifacts', action='store_true', help='retain bounded diagnostics, never the disposable disk')
+    return parser
+
+
+def main():
+    parser = argument_parser()
     args = parser.parse_args()
     args.verify = args.verify or args.verify_image
     if os.geteuid() == 0:
@@ -349,6 +357,11 @@ def main():
         settings['mcp_ports'] = list(dict.fromkeys(args.mcp_port))
         if args.project_name is not None:
             settings['workdir'] = project_workdir(args.project_name)
+        if args.project_relative is not None:
+            if (not args.project_name or args.serve or args.project_relative.is_absolute()
+                    or '..' in args.project_relative.parts):
+                raise ValueError('--project-relative needs a folder below a one-off project root')
+            settings['project_relative'] = str(args.project_relative)
         if args.hostname:
             settings['hostname'] = args.hostname
         if args.serve:
@@ -427,6 +440,7 @@ def main():
     vm_lock = None
     sqlite_locks = {}
     supervisor_lock = None
+    control = None
     clients_lock = None
     vsock = None
     status = os.fdopen(args.status_fd, 'w') if args.status_fd is not None else None
@@ -440,6 +454,7 @@ def main():
     print(f'Writable workspace: {workspace}\nPrivate run artifacts: {base}', flush=True)
     try:
         if args.serve:
+            timer = ShutdownTimer()
             private_directory(args.serve)
             supervisor_lock = os.open(args.serve/'supervisor.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
             try:
@@ -482,6 +497,7 @@ def main():
                 raise RuntimeError('VM directory does not match the selected base image')
             disk = private_disk
         else:
+            base_disk = disk
             overlay = base/'overlay.qcow2'
             subprocess.run([shutil.which('qemu-img'), 'create', '-f', 'qcow2',
                             '-F', 'qcow2', '-b', str(disk), str(overlay)],
@@ -489,6 +505,12 @@ def main():
             disk = overlay
         proxies = Processes(base, allow_file=allow, idle_timeout=args.idle_timeout,
                             preexec_fn=die_with_parent if args.serve else None)
+        if args.serve:
+            try:
+                from .workspace_vm import record_settings
+            except ImportError:
+                from workspace_vm import record_settings
+            record_settings(args, base_disk, proxies.allow, settings['mounts'])
         proxies.start('sandbox')
         helpers.append(('HTTPS proxy', proxies.children['sandbox']))
         if settings['mcp_ports']:
@@ -511,9 +533,11 @@ def main():
         serve_files = []
         if args.serve:
             shutil.copyfile(Path(__file__).with_name('sandbox_enter.py'), source/'sandbox_enter.py')
+            for name in ('omnigent_status.py', 'omnigent_claude.py'):
+                shutil.copyfile(Path(__file__).with_name(name), source/name)
             shutil.copyfile(args.serve/'ssh'/'client_ed25519.pub', source/'ssh_client.pub')
             shutil.copyfile(args.serve/'ssh'/'host_ed25519', source/'ssh_host_ed25519')
-            serve_files = ['sandbox_enter.py', 'ssh_client.pub', 'ssh_host_ed25519']
+            serve_files = ['sandbox_enter.py', 'omnigent_status.py', 'omnigent_claude.py', 'ssh_client.pub', 'ssh_host_ed25519']
         for asset in settings['assets']:
             shutil.copyfile(asset['source'], source/asset['seed'])
         seed = base/'seed.iso'
@@ -594,6 +618,7 @@ def main():
             if (report_dir/'ready').exists() and batch_deadline is None:
                 batch_deadline = time.monotonic()+command_timeout if command_timeout else float('inf')
                 if args.serve:
+                    control = WorkspaceControl(args.serve, clients_lock, report_dir, timer)
                     vm_info = args.serve/'vm.json.tmp'
                     vm_info.write_text(json.dumps({'cid': vsock[1], 'pid': os.getpid(), 'run': str(base)}))
                     vm_info.rename(args.serve/'vm.json')
@@ -604,21 +629,12 @@ def main():
                         except OSError:
                             pass  # The starting client has gone; the lock check below still applies.
                         status = None
-                    print('Workspace VM ready; waiting for its last session to end.', flush=True)
-            if args.serve and batch_deadline is not None and stopping is None:
-                # The first client took its shared lock before it started this
-                # supervisor, so the exclusive lock means the last one left.
-                # New clients that see it held wait for this process to exit.
-                try:
-                    fcntl.flock(clients_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError:
-                    pass
-                else:
-                    print('Last session ended; powering off.', flush=True)
-                    (args.serve/'vm.json').unlink(missing_ok=True)
-                    # The report folder is guest-writable: never follow a planted link.
-                    replace_file(report_dir, 'stop', b'stop')
-                    stopping = time.monotonic()
+                    print(f'Workspace VM ready. Grace {timer.grace}s, unattended limit {timer.maximum}s.', flush=True)
+            if control and stopping is None and control.poll():
+                print('Workspace shutdown requested or timer expired. Powering off.', flush=True)
+                (args.serve/'vm.json').unlink(missing_ok=True)
+                replace_file(report_dir, 'stop', b'stop')
+                stopping = time.monotonic()
             if stopping is not None and time.monotonic() > stopping+120:
                 raise TimeoutError('guest did not power off within 120 seconds of the stop request')
             if (args.batch or args.verify) and batch_deadline is not None and time.monotonic() > batch_deadline:
@@ -658,7 +674,8 @@ def main():
                 status.close()
             except OSError:
                 pass
-        if args.serve:
+        if control:
+            control.stop_listening()
             (args.serve/'vm.json').unlink(missing_ok=True)
         # Cancel MCP relays even when the external server leaves streams open.
         # This also closes automatically on abrupt launcher death (Unix socket EOF).
@@ -698,10 +715,11 @@ def main():
         persistence = 'Guest disk changes persist in '+str(vm_dir) if vm_dir else 'Guest disk changes are discarded'
         artifacts = f'Diagnostics retained at {base}' if keep else 'Temporary run artifacts removed'
         print(f'\n{artifacts}. Workspace edits persist. {persistence}.')
-        # Last of all: a new supervisor may start, and take over the log and
-        # the run folder, once this lock is free.
+        # Release start.lock last so a waiting client sees the completed shutdown.
         if supervisor_lock is not None:
             os.close(supervisor_lock)
+        if control:
+            control.close()
 
 
 def entrypoint():

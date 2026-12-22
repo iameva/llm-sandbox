@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from qemu import workspace_vm
-from qemu.workspace_vm import (slug, workspace_key, find_root, strip_host_block, newest_login,
+from qemu.workspace_vm import (slug, workspace_key, find_root, personal_defaults,
                                prepare_state, acquire_vm, ssh_argv, write_json, open_lock, start_supervisor)
 from qemu.sandbox_enter import parse_request, session_environment
 
@@ -220,13 +220,6 @@ class LockTests(Fixture):
 class SeedTests(Fixture):
     CONFIG = 'host:\n  host_id: d053e45dc25c43c1818093fbace860db\n  name: sandbox\nserver: https://omni.example\n'
 
-    def test_host_block_goes_and_everything_else_stays(self):
-        self.assertEqual(strip_host_block(self.CONFIG), 'server: https://omni.example\n')
-        text = 'a: 1\nhost:\n  name: x\n  list:\n  - y\nhosted: 2\nz:\n  host: kept\n'
-        self.assertEqual(strip_host_block(text), 'a: 1\nhosted: 2\nz:\n  host: kept\n')
-        self.assertEqual(strip_host_block('host: {name: x}\nserver: s\n'), 'server: s\n')
-        self.assertEqual(strip_host_block('server: s\n'), 'server: s\n')
-
     def folder(self, name, tokens=None, config=None, modified=None):
         path = self.base/name
         path.mkdir(parents=True)
@@ -238,14 +231,13 @@ class SeedTests(Fixture):
             (path/'config.yaml').write_text(config)
         return path
 
-    def test_newest_login_wins(self):
-        old = self.folder('old', '{"old": 1}', modified=1000)
-        new = self.folder('new', '{"new": 1}', modified=2000)
-        none = self.folder('none')
-        self.assertEqual(newest_login([old, none, new]), new)
-        self.assertIsNone(newest_login([none, self.base/'missing']))
+    def test_only_personal_defaults_are_shared(self):
+        folder = self.folder('shared', config=self.CONFIG + (
+            'providers: {token: secret}\nharness: {default: codex, args: [secret]}\n'))
+        self.assertEqual(personal_defaults(folder),
+                         b'harness:\n  default: codex\nserver: https://omni.example\n')
 
-    def test_new_workspace_gets_the_newest_login_without_a_host(self):
+    def test_new_workspace_gets_only_the_shared_login_without_a_host(self):
         shared = self.folder('shared', '{"shared": 1}', self.CONFIG, modified=1000)
         states = self.base/'states'
         newer = self.folder('states/other-12345678', '{"newer": 1}', 'server: https://newer.example\n',
@@ -253,18 +245,18 @@ class SeedTests(Fixture):
         root = self.base/'listo'
         state = prepare_state(root, states, shared)
         self.assertEqual(state, states/workspace_key(root))
-        self.assertEqual((state/'auth_tokens.json').read_text(), '{"newer": 1}')
+        self.assertEqual((state/'auth_tokens.json').read_text(), '{"shared": 1}')
         self.assertEqual((state/'auth_tokens.json').stat().st_mode & 0o777, 0o600)
-        self.assertEqual((state/'config.yaml').read_text(), 'server: https://newer.example\n')
+        self.assertEqual((state/'config.yaml').read_text(), 'server: https://omni.example\n')
         self.assertEqual(state.stat().st_mode & 0o777, 0o700)
         # An existing folder keeps its own login and identity.
         (state/'config.yaml').write_text('host:\n  name: listo\n')
         (newer/'auth_tokens.json').write_text('{"newest": 1}')
         prepare_state(root, states, shared)
-        self.assertEqual((state/'auth_tokens.json').read_text(), '{"newer": 1}')
+        self.assertEqual((state/'auth_tokens.json').read_text(), '{"shared": 1}')
         self.assertEqual((state/'config.yaml').read_text(), 'host:\n  name: listo\n')
 
-    def test_part_seeded_folder_seeds_again_and_no_login_leaves_it_empty(self):
+    def test_existing_login_survives_seeding_without_config(self):
         states = self.base/'states'
         root = self.base/'listo'
         state = prepare_state(root, states, self.base/'missing')
@@ -272,7 +264,7 @@ class SeedTests(Fixture):
         (state/'auth_tokens.json').write_text('{"partial": 1}')
         shared = self.folder('shared', '{"shared": 1}', self.CONFIG)
         prepare_state(root, states, shared)
-        self.assertEqual((state/'auth_tokens.json').read_text(), '{"shared": 1}')
+        self.assertEqual((state/'auth_tokens.json').read_text(), '{"partial": 1}')
         self.assertEqual((state/'config.yaml').read_text(), 'server: https://omni.example\n')
 
     def test_planted_links_are_neither_read_nor_followed(self):

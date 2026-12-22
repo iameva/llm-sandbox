@@ -1,11 +1,13 @@
 # Omnigent workspace VM: one VM per workspace, many sessions
 
+The [daily use changes](omnigent-daily-use.md) supersede the original root selection, login and shutdown rules below.
+
 Status: built 2026-12-14; awaiting the local test on the host (see "Local test"). Replaces the slots plan (never
 built), which gave each parallel launch its own VM.
 
 ## Problem
 
-`,omnigent-sandbox.sh` boots one VM per call, and every VM mounts the one
+`,omni` boots one VM per call, and every VM mounts the one
 host folder `~/.config/llm-sandbox/omnigent` at `~/.omnigent`. A second call
 stops with "shared omnigent state is already in use": `chat.db` uses SQLite
 WAL, so the launcher locks the folder. The folder also holds the host
@@ -16,7 +18,7 @@ The operator runs several sessions on one project at once.
 
 ## Goal
 
-- First `,omnigent-sandbox.sh` in a workspace starts that workspace's VM and
+- First `,omni` in a workspace starts that workspace's VM and
   a session in it. Each later call in the same workspace starts another
   session in the same VM.
 - The VM stops when its last session ends.
@@ -90,7 +92,7 @@ If none runs, the call starts a new VM rooted at its own folder.
    waits for the guest to report ready, then waits for the last client to
    leave and powers the VM off.
 2. **Client** (`qemu/workspace_vm.py attach`, called by `sandbox-run.sh`).
-   Each `,omnigent-sandbox.sh` call is a client, the first one included. It
+   Each `,omni` call is a client, the first one included. It
    starts the supervisor if none runs, then opens one SSH session into the
    VM and returns that session's exit status.
 3. **Guest setup** (`qemu/sandbox_guest.py`, split). Boot does what
@@ -344,24 +346,24 @@ Unit tests: `python3 -B -m unittest discover -s qemu -v` and, from `tests/`,
 
 On the host, after `sh install.sh`:
 
-1. `~/projects/listo`, terminal A: `,omnigent-sandbox.sh --shell`. It boots.
+1. `~/projects/listo`, terminal A: `,omni --shell`. It boots.
    `hostname` prints `listo`; `pwd` prints `/work/listo`;
    `systemctl status llm-sandbox-ssh.socket` is active (no image rebuild needed).
-2. Terminal B, same folder: `,omnigent-sandbox.sh --shell`. It attaches with
+2. Terminal B, same folder: `,omni --shell`. It attaches with
    no boot. `ps -e | grep zsh` shows both sessions.
 3. In A and B: `omnigent run`. The web UI shows one host `listo`, logged in,
    with both sessions.
 4. Exit A; B keeps working. Exit B; the VM powers off
    (`pgrep -f 'qemu-system.*listo'` prints nothing).
 5. In another project, at the same time as one in `listo`:
-   `,omnigent-sandbox.sh`. A second VM and host start, logged in.
-6. `cd web && ,omnigent-sandbox.sh --shell` in terminal C, while A runs.
+   `,omni`. A second VM and host start, logged in.
+6. `cd web && ,omni --shell` in terminal C, while A runs.
    It attaches to A's VM with no boot; `pwd` prints `/work/listo/web`;
    `hostname` prints `listo`. Exit C.
-7. With nothing running, `,omnigent-sandbox.sh --shell` in `listo/web`: it
+7. With nothing running, `,omni --shell` in `listo/web`: it
    boots a VM; `hostname` prints `web`, `pwd` prints `/work/web`.
 8. Start in A, then `kill -9` its launcher from a third terminal; B keeps
    working; exiting B still powers the VM off.
 9. Resize terminal B; Ctrl-C a running command in B.
-10. Rollback: `SANDBOX_OMNIGENT_VM=single ,omnigent-sandbox.sh` boots one VM
+10. Rollback: `SANDBOX_OMNIGENT_VM=single ,omni` boots one VM
    on the shared folder as before.
