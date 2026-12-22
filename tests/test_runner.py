@@ -188,7 +188,7 @@ class RunnerTests(RunnerFixture):
         self.assertEqual(self.command(), ["omnigent", "run"])
         self.assertIn("OMNIGENT_ANALYTICS=0", self.values("--env"))
         self.assertEqual(self.launch("omnigent", "claude").returncode, 0)
-        self.assertEqual(self.command(), ["omnigent", "claude"])
+        self.assertEqual(self.command(), ["omnigent", "claude", "--dangerously-skip-permissions"])
         self.assertEqual(self.launch("omnigent", "--shell").returncode, 0)
         self.assertEqual(self.command(), ["zsh"])
         for args in (["--backend", "deepseek"], ["--model", "x"]):
@@ -199,6 +199,24 @@ class RunnerTests(RunnerFixture):
                 self.assertIn("omnigent takes no --backend or --model", result.stderr)
                 self.assertFalse(self.capture.exists())
 
+    def test_single_vm_omnigent_passes_permissions_after_the_harness(self):
+        result = self.launch("omnigent", "--debug", "claude", "-p", "two words",
+                             SANDBOX_OMNIGENT_VM="single")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.command(), ["omnigent", "--debug", "claude",
+                                          "--dangerously-skip-permissions", "-p", "two words"])
+
+    def test_omnigent_preserves_explicit_permissions(self):
+        for args in (("claude", "--permission-mode", "plan"),
+                     ("claude", "--dangerously-skip-permissions"),
+                     ("codex", "--sandbox=read-only"),
+                     ("codex", "-c", 'approval_policy="on-request"'),
+                     ("codex", "--dangerously-bypass-approvals-and-sandbox")):
+            with self.subTest(args=args):
+                result = self.launch("omnigent", *args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.command(), ["omnigent", *args])
+
     def test_omnigent_leaves_shared_codex_memories_alone(self):
         codex = self.home / ".config/llm-sandbox/codex"
         codex.mkdir(parents=True, exist_ok=True)
@@ -206,7 +224,7 @@ class RunnerTests(RunnerFixture):
         database.write_bytes(b"existing memories")
         result = self.launch("omnigent", "codex")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(self.command(), ["omnigent", "codex"])
+        self.assertEqual(self.command(), ["omnigent", "codex", "--dangerously-bypass-approvals-and-sandbox"])
         self.assertNotIn("memories_1.sqlite", result.stderr)
         self.assertEqual(database.read_bytes(), b"existing memories")
 

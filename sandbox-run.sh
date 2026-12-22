@@ -344,12 +344,24 @@ for ((i=0; i<${#backend_records[@]}; i+=2)); do
 done
 unset backend_records value
 
-# A bare omnigent starts its background host and returns, which would end
-# the VM at once. With no arguments, run the default agent; any arguments,
-# such as "claude" or "run --harness codex", pass through instead.
-if [[ "$AGENT" == "omnigent" && $# -eq 0 ]]; then
-    CMD+=(run)
-fi
+# Pass permissions through Omnigent so it also applies them to the Codex
+# app-server thread. Keep any explicit permission choice from the caller.
+omnigent_permission_default() {
+    local harness=$1 arg
+    shift
+    for arg in "$@"; do
+        case "$harness:$arg" in
+            claude:--permission-mode|claude:--permission-mode=*|claude:--dangerously-skip-permissions) return ;;
+            codex:--dangerously-bypass-approvals-and-sandbox|codex:--yolo|codex:--full-auto) return ;;
+            codex:--sandbox|codex:--sandbox=*|codex:-s*|codex:--ask-for-approval|codex:--ask-for-approval=*) return ;;
+            codex:-a*|codex:*approval_policy=*|codex:*sandbox_mode=*|codex:*default_permissions=*) return ;;
+        esac
+    done
+    case "$harness" in
+        claude) CMD+=(--dangerously-skip-permissions) ;;
+        codex) CMD+=(--dangerously-bypass-approvals-and-sandbox) ;;
+    esac
+}
 
 # Everything below appends to ENVS, so it must stay after
 # configure_agent — that function assigns ENVS wholesale for some agents
@@ -378,6 +390,20 @@ elif [[ "${SANDBOX_CHECK:-}" == "1" || "${1:-}" == "--check" ]]; then
     VERIFY=1
     CMD=(true)
     set --
+elif [[ "$AGENT" == omnigent ]]; then
+    # Bare omnigent starts its host and exits, which would end the VM.
+    if (( $# == 0 )); then
+        CMD+=(run)
+    fi
+    while [[ "${1:-}" == --debug || "${1:-}" == --log-to-stderr || "${1:-}" == --profiling ]]; do
+        CMD+=("$1")
+        shift
+    done
+    if [[ "${1:-}" == claude || "${1:-}" == codex ]]; then
+        CMD+=("$1")
+        omnigent_permission_default "$@"
+        shift
+    fi
 fi
 
 # ---------------------------------------------------------------------

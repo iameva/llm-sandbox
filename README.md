@@ -21,6 +21,11 @@ VMs started by the old launcher first. Installation removes the old
 | `,omni stop` | Shut down this idle workspace now. |
 | `,omni restart` | Stop this idle VM and open a new default session using current settings. |
 
+`,omni claude` skips permission prompts by default. `,omni codex` skips
+approvals and disables Codex's internal sandbox. Both still run inside
+the VM with its network rules. To choose a different mode, use options
+such as `,omni claude --permission-mode plan` or `,omni codex --sandbox read-only`.
+
 **The whole Git worktree is writable**, even when you launch from a subfolder.
 Starting in `listo/web` and then `listo/backend` gives you two terminals in
 one VM, regardless of launch order. Outside Git, a launch joins the outermost

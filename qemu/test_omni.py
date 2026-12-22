@@ -57,7 +57,9 @@ class OmniTests(unittest.TestCase):
     def test_launch_shortcuts_and_extra_harnesses(self):
         env = dict(SANDBOX_DRY_RUN='1', SANDBOX_QEMU_DISK='/images/example')
         for args, expected in [((), ['omnigent', 'run']), (('shell',), ['zsh']),
-                               (('codex', '-p', 'hello world'), ['omnigent', 'codex', '-p', 'hello world'])]:
+                               (('codex', '-p', 'hello world'), ['omnigent', 'codex',
+                                                               '--dangerously-bypass-approvals-and-sandbox',
+                                                               '-p', 'hello world'])]:
             argv = shlex.split(self.omni(*args, **env).stdout)
             self.assertEqual(argv[argv.index('--command')+1:], expected)
             self.assertFalse(any(x.endswith('/.gemini') for x in argv))
@@ -111,7 +113,7 @@ class OmniTests(unittest.TestCase):
             refused = self.omni('--no-host-mcp', 'codex', check=False, **env)
             self.assertIn('Refusing to join', refused.stderr)
             self.assertEqual(refused.stdout, '')
-            self.assertEqual(self.omni('codex', **env).stdout.strip(), 'web omnigent codex')
+            self.assertEqual(self.omni('codex', **env).stdout.strip(), 'web omnigent codex --dangerously-bypass-approvals-and-sandbox')
 
     def test_status_logs_doctor_and_stop(self):
         self.exercise_running_workspace('stop')
