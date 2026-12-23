@@ -44,7 +44,7 @@ install -m 0644 egress-allowlist.txt "$ALLOW"
 
 # Keep the QEMU runtime beside its dependencies; no VMs or images are built.
 mkdir -p "$CONF/qemu"
-for file in sandbox.py sandbox_guest.py sandbox_enter.py workspace_vm.py workspace_control.py omni.py omnigent_status.py omnigent_claude.py network_relay.py guest_egress.py relay_guard.py proxy_process.py guest_verify.py runtime_support.py images.py \
+for file in sandbox.py sandbox_guest.py sandbox_enter.py workspace_vm.py workspace_up.py workspace_control.py omni.py omnigent_status.py omnigent_claude.py omnigent_full_access.py network_relay.py guest_egress.py relay_guard.py proxy_process.py guest_verify.py runtime_support.py images.py \
         build_image.py build_support.py provision_agents.py browser-smoke.mjs fontconfig-symbols.conf; do
     install -m 0644 "qemu/$file" "$CONF/qemu/$file"
 done

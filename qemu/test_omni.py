@@ -11,7 +11,7 @@ import threading
 import time
 import unittest
 
-from qemu.workspace_control import ShutdownTimer, WorkspaceControl
+from qemu.workspace_control import OwnedControl, ShutdownTimer, WorkspaceControl
 from qemu.workspace_vm import workspace_key
 
 REPO = Path(__file__).resolve().parents[1]
@@ -57,9 +57,7 @@ class OmniTests(unittest.TestCase):
     def test_launch_shortcuts_and_extra_harnesses(self):
         env = dict(SANDBOX_DRY_RUN='1', SANDBOX_QEMU_DISK='/images/example')
         for args, expected in [((), ['omnigent', 'run']), (('shell',), ['zsh']),
-                               (('codex', '-p', 'hello world'), ['omnigent', 'codex',
-                                                               '--dangerously-bypass-approvals-and-sandbox',
-                                                               '-p', 'hello world'])]:
+                               (('codex', '-p', 'hello world'), ['omnigent', 'codex', '-p', 'hello world'])]:
             argv = shlex.split(self.omni(*args, **env).stdout)
             self.assertEqual(argv[argv.index('--command')+1:], expected)
             self.assertFalse(any(x.endswith('/.gemini') for x in argv))
@@ -68,6 +66,52 @@ class OmniTests(unittest.TestCase):
             self.assertEqual(sum(x.endswith(':/home/fedora/'+mount) for x in argv), 1)
         bad = self.omni(**env, SANDBOX_OMNIGENT_EXTRAS='unknown', check=False)
         self.assertNotEqual(bad.returncode, 0)
+
+    def test_up_passes_folders_and_access_options(self):
+        env = dict(SANDBOX_DRY_RUN='1', SANDBOX_QEMU_DISK='/images/example')
+        argv = shlex.split(self.omni('up', '--mcp-port', '8000', '../my app', 'b', **env).stdout)
+        self.assertEqual(argv[2], 'up')
+        self.assertEqual([argv[i+1] for i, a in enumerate(argv) if a == '--path'], ['../my app', 'b'])
+        self.assertEqual(argv[argv.index('--mcp-port')+1], '8000')
+        self.assertFalse(any('dangerously' in a for a in argv))
+        self.assertNotIn('--path', shlex.split(self.omni('up', **env).stdout))
+        self.assertIn('unknown ,omni up option', self.omni('up', '--force', **env, check=False).stderr)
+        self.assertNotEqual(self.omni('up', **env, SANDBOX_OMNIGENT_VM='single', check=False).returncode, 0)
+
+    def test_stop_by_path_and_restart_with_an_owned_vm(self):
+        self.run_dir.mkdir(parents=True, mode=0o700)
+        self.run_dir.parent.chmod(0o700)
+        (self.run_dir/'launch.json').write_text(json.dumps(
+            {'root': str(self.project), 'explicit': True, 'name': 'my-project-x'}))
+        (self.run_dir/'vm.json').write_text('{}')
+        report = self.home/'report'
+        report.mkdir()
+        lock = (self.run_dir/'supervisor.lock').open('w')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with (self.run_dir/'clients.lock').open('w') as clients:
+            fcntl.flock(clients, fcntl.LOCK_SH)
+            control = OwnedControl(self.run_dir, clients.fileno(), report)
+            control.ready = True
+            def supervise():
+                while not control.poll():
+                    time.sleep(.02)
+                control.close()
+                lock.close()
+            thread = threading.Thread(target=supervise)
+            thread.start()
+            status = self.omni('status').stdout
+            self.assertIn('my-project-x', status)
+            self.assertIn('manual', status)
+            self.assertIn('Full access  unknown', self.omni('doctor').stdout)
+            self.assertIn('belongs to an ,omni up', self.omni('restart', '--force', check=False).stderr)
+            self.assertIn('no workspace VM', self.omni('stop', str(self.home), check=False).stderr)
+            other = self.project/'other'
+            (other/'.git').mkdir(parents=True)
+            self.assertIn('no workspace VM', self.omni('stop', str(other), check=False).stderr)
+            # An open terminal does not block it, and --force is not needed.
+            self.assertIn('Stopped', self.omni('stop', str(self.web)).stdout)
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
 
     def test_import_login_selects_one_project_and_preserves_shared_login(self):
         source = self.config/'omnigent-workspaces'/self.key

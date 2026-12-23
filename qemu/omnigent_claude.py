@@ -1,5 +1,9 @@
 #!/usr/bin/python3 -I
-"""Supply forwarded HTTP tools to Omnigent's native Claude sessions."""
+"""Supply forwarded HTTP tools to Omnigent's native Claude sessions.
+
+In VMs started by ,omni up, also reject worktree launches and leave the
+permission mode to the guest policy.
+"""
 import json
 import os
 from pathlib import Path
@@ -63,10 +67,51 @@ def launch_args(args, home, cwd, ports):
     return [*args[:index], '--mcp-config', json.dumps({'mcpServers': servers}), *args[index:]]
 
 
+def without_permission_mode(args):
+    """An explicit mode would defeat the full access policy.
+
+    The runner hook covers stored sessions. This also covers Omnigent's SDK
+    agents, which always pass a mode.
+    """
+    kept = []
+    index = 0
+    while index < len(args):
+        arg = args[index]
+        if arg == '--':
+            return kept + args[index:]
+        if arg == '--permission-mode':
+            index += 2
+            continue
+        if not arg.startswith('--permission-mode='):
+            kept.append(arg)
+        index += 1
+    return kept
+
+
+def requests_worktree(args):
+    """True for --worktree and -w, alone, with a value or after -p and -c."""
+    for arg in args:
+        if arg == '--':
+            return False
+        if arg == '--worktree' or arg.startswith('--worktree=') or re.match(r'-[pc]*w', arg):
+            return True
+    return False
+
+
 def main():
     args = sys.argv[1:]
+    session = {}
     try:
-        ports = json.loads(Path('/mnt/seed/session.json').read_text()).get('mcp_ports', [])
+        session = json.loads(Path('/mnt/seed/session.json').read_text())
+    except (OSError, ValueError):
+        pass
+    if isinstance(session, dict) and session.get('explicit'):
+        if requests_worktree(args):
+            print('Worktrees are disabled in this workspace. All sessions share one checkout.', file=sys.stderr)
+            return 2
+        args = without_permission_mode(args)
+    try:
+        ports = session.get('mcp_ports', [])
         args = launch_args(args, Path.home(), Path.cwd(), ports)
     except (OSError, ValueError, AttributeError, TypeError, RecursionError):
         # A missing or malformed optional config must not prevent a native launch.
@@ -75,4 +120,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

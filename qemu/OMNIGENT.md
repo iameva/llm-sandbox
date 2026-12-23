@@ -31,7 +31,36 @@ in again in the affected workspace if needed. To refresh the shared source,
 run `SANDBOX_OMNIGENT_VM=single ,omni login SERVER_URL`.
 Shared changes don't rewrite existing workspace configurations.
 
+## Workspaces started with `,omni up`
+
+The command owns its VMs through a pipe that only it can hold open. When it
+ends for any reason, each supervisor shuts its VM down. In a normal shutdown
+the guest first runs `omnigent stop`, for at most 20 seconds. A second Ctrl-C
+skips that.
+
+The host name is chosen at first start and stored as `host.name` in the
+workspace's `config.yaml`. A workspace whose folder name is already taken by
+another state folder gets a short, unused suffix. Names and host IDs then stay.
+
+Full access has three parts, all inside the guest: a managed Claude policy,
+a managed Codex policy, and `omnigent_full_access.py`, which removes the
+permission mode that Omnigent stores with each session. The last part
+replaces an internal Omnigent function. If an Omnigent release changes it,
+the image check fails, `,omni doctor` shows `Full access  failed` and no
+agent session starts. Do not run `omnigent upgrade` inside the VM.
+
+The image therefore pins Omnigent. To update it, raise `OMNIGENT_VERSION` in
+`qemu/provision_agents.py` and rebuild the image. The image check stores each
+permission mode in a fake session, builds the Claude and Codex commands with
+Omnigent's own code and fails if a mode remains. Then start one Claude and one
+Codex session from the phone: no check covers a live server.
+
+You can still change the mode inside a running session. Its next start has
+full access again. Explicit deny rules in Claude settings still apply.
+
 ## Controls
+
+The two timers apply only to VMs started without `,omni up`.
 
 | Variable | Default | Effect |
 | --- | --- | --- |
@@ -77,8 +106,11 @@ disconnected, verify the proxy is running on the host at the configured URL.
 
 ## Remote diagnostics
 
-The guest checks `omnigent host status --all --sessions --json` roughly
-every five seconds. It can start the native host in the background when
+The guest checks `omnigent host status --all --json` roughly every five
+seconds. VMs without `,omni up` add `--sessions`, which their timers need. It
+sends one request per old session, so many sessions can exceed its 12-second
+limit; the connection then shows as unknown. VMs from `,omni up` skip it and
+report no task count. It can start the native host in the background when
 a remote server is configured and no daemon is running. Initial startup
 allows ten seconds for an interactive launcher to start it first. Failed
 starts retry after a minute. The monitor runs under the guest session service,

@@ -10,15 +10,18 @@ import time
 try:
     from .runtime_support import private_directory, validate_base_image
     from .workspace_control import ShutdownTimer, request
-    from .workspace_vm import find_root, read_json, running_vm, seed_defaults, workspace_key
+    from .workspace_vm import (exclusively_held, find_root, git_root, read_json, running_vm,
+                               seed_defaults, slug, started_by_up, workspace_key)
 except ImportError:
     from runtime_support import private_directory, validate_base_image
     from workspace_control import ShutdownTimer, request
-    from workspace_vm import find_root, read_json, running_vm, seed_defaults, workspace_key
+    from workspace_vm import (exclusively_held, find_root, git_root, read_json, running_vm,
+                               seed_defaults, slug, started_by_up, workspace_key)
 
 
 HELP = """Usage: ,omni [COMMAND]
 
+  ,omni up [PATH...]        Start workspaces and keep them online from this terminal
   ,omni                     Start the default agent
   ,omni codex               Start Codex (other Omnigent commands also work)
   ,omni shell               Open a shell in this workspace
@@ -26,11 +29,14 @@ HELP = """Usage: ,omni [COMMAND]
   ,omni status              List running workspace VMs
   ,omni doctor              Check this workspace without starting a VM
   ,omni logs                Show the supervisor log and proxy log path
-  ,omni stop [--force]      Shut down this VM
+  ,omni stop [PATH]         Shut down this VM or the one for PATH
   ,omni restart [--force]   Shut down this VM and start a new session
   ,omni import-login PATH   Seed shared defaults from a signed-in project
 
-Use --force only to interrupt sessions. Use ,omni -- COMMAND to skip shortcuts.
+A VM started with ,omni up runs until you press Ctrl-C there or use ,omni stop,
+which interrupts running work. Options for ,omni up go before the paths:
+--mcp-port PORT, --no-host-mcp. For a VM started by an ordinary launch, use
+--force to interrupt sessions. Use ,omni -- COMMAND to skip shortcuts.
 """
 
 
@@ -39,6 +45,11 @@ def duration(seconds):
         return '-'
     hours, rest = divmod(seconds, 3600)
     return f'{hours}:{rest // 60:02}:{rest % 60:02}'
+
+
+def host_label(launch, root):
+    name = launch.get('name')
+    return name if isinstance(name, str) else slug(root.name)
 
 
 def show_status(cache):
@@ -54,18 +65,21 @@ def show_status(cache):
         try:
             state = request(run)
         except (OSError, RuntimeError, ValueError):
-            rows.append((str(root), '?', 'unavailable', '?', '-', '-'))
+            state = 'starting' if launch.get('explicit') and not (run/'vm.json').exists() else 'unavailable'
+            rows.append((host_label(launch, root), str(root), '?', state, '-', '?', '-', '-'))
             continue
-        shutdown = 'stopping' if state['stopping'] else duration(state['remaining'])
+        explicit = state.get('explicit')
+        shutdown = 'stopping' if state['stopping'] else 'manual' if explicit else duration(state['remaining'])
+        connection = state['connection'] if state.get('ready', True) else 'starting'
         if state['remaining'] is not None and state['activity'] != 'idle':
             shutdown += ' limit'
         tasks = None if state['activity'] == 'unknown' else state['tasks']
-        rows.append((str(root), state['clients'], state['connection'], tasks,
+        rows.append((host_label(launch, root), str(root), state['clients'], connection, state['login'], tasks,
                      duration(state['uptime']), shutdown))
     if not rows:
         print('No running Omnigent workspace VMs.')
         return
-    rows.insert(0, ('PROJECT', 'TERMINALS', 'REMOTE', 'TASKS', 'UPTIME', 'SHUTDOWN'))
+    rows.insert(0, ('HOST', 'PROJECT', 'TERMINALS', 'REMOTE', 'LOGIN', 'TASKS', 'UPTIME', 'SHUTDOWN'))
     widths = [max(len(str(item)) for item in column) for column in zip(*rows)]
     for row in rows:
         print('  '.join(str(item if item is not None else '?').ljust(width)
@@ -92,6 +106,8 @@ def doctor(root, run, state, shared):
     print(f'Connection {info["connection"]}')
     print(f'Login      {info["login"]}')
     print(f'Activity   {info["activity"]}')
+    if info.get('explicit'):
+        print(f'Full access  {info.get("full_access", "unknown")}')
     print('Harnesses  ' + (', '.join(info['harnesses']) or 'unknown'))
     if info['login'] == 'required':
         print('Run ,omni login SERVER_URL to sign in.')
@@ -112,9 +128,23 @@ def logs(run):
         print(log.read().decode(errors='replace'), end='')
 
 
+def ask_to_stop(run, force):
+    # A VM that has just started may not listen yet.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            return request(run, action='stop', force=force)
+        except (FileNotFoundError, ConnectionRefusedError):
+            if (run/'stopping').exists():
+                return  # Already shutting down. Wait for it.
+            if time.monotonic() >= deadline or not exclusively_held(run/'supervisor.lock'):
+                raise RuntimeError('the VM does not answer. Check ,omni logs.') from None
+            time.sleep(.2)
+
+
 def stop(run, force):
     with (run/'supervisor.lock').open('rb') as lock:
-        request(run, action='stop', force=force)
+        ask_to_stop(run, force)
         deadline = time.monotonic() + 150
         while True:
             try:
@@ -124,6 +154,14 @@ def stop(run, force):
                 if time.monotonic() >= deadline:
                     raise RuntimeError('shutdown still pending. Check ,omni logs.')
                 time.sleep(.2)
+
+
+def selected_root(path, cache):
+    """The workspace for a path, even if its folder has gone."""
+    path = path.expanduser().resolve()
+    root = git_root(path) or path
+    # Never an outer workspace: the caller named this one.
+    return path if running_vm(cache, path) else root
 
 
 def main(argv):
@@ -137,6 +175,8 @@ def main(argv):
     if command in ('--help', '-h', 'help'):
         print(HELP)
         return
+    if command == 'up':
+        os.execv(launcher[0], [*launcher, '--up', *argv[1:]])
     if command not in ('status', 'doctor', 'logs', 'stop', 'restart', 'import-login'):
         if command == '--':
             argv = argv[1:]
@@ -146,6 +186,8 @@ def main(argv):
     parser = argparse.ArgumentParser(prog=f',omni {command}')
     if command in ('stop', 'restart'):
         parser.add_argument('--force', action='store_true')
+        if command == 'stop':
+            parser.add_argument('path', nargs='?', type=Path)
     elif command == 'import-login':
         parser.add_argument('project', type=Path)
     args = parser.parse_args(argv[1:])
@@ -162,7 +204,10 @@ def main(argv):
         private_directory(shared)
         seed_defaults(source, shared, importing=True)
         return
-    root = find_root(Path.cwd(), cache)
+    if getattr(args, 'path', None):
+        root = selected_root(args.path, cache)
+    else:
+        root = find_root(Path.cwd(), cache)
     run = running_vm(cache, root)
     if command == 'logs':
         return logs(cache/workspace_key(root))
@@ -173,6 +218,8 @@ def main(argv):
     if os.environ.get('SANDBOX_DRY_RUN') == '1':
         print(f'Would {command} {root}')
         return
+    if command == 'restart' and started_by_up(run):
+        raise RuntimeError('this VM belongs to an ,omni up terminal. Use ,omni stop, then ,omni up.')
     if command == 'restart':
         # Keep the same root even when a non-Git child loses its running ancestor.
         os.environ.update(SANDBOX_OMNIGENT_ROOT=str(root), SANDBOX_OMNIGENT_VM='workspace')

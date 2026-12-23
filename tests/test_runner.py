@@ -188,7 +188,8 @@ class RunnerTests(RunnerFixture):
         self.assertEqual(self.command(), ["omnigent", "run"])
         self.assertIn("OMNIGENT_ANALYTICS=0", self.values("--env"))
         self.assertEqual(self.launch("omnigent", "claude").returncode, 0)
-        self.assertEqual(self.command(), ["omnigent", "claude", "--dangerously-skip-permissions"])
+        self.assertEqual(self.command(), ["omnigent", "claude"])
+        self.assertIn("--permission-default=--dangerously-skip-permissions", self.argv())
         self.assertEqual(self.launch("omnigent", "--shell").returncode, 0)
         self.assertEqual(self.command(), ["zsh"])
         for args in (["--backend", "deepseek"], ["--model", "x"]):
@@ -224,7 +225,8 @@ class RunnerTests(RunnerFixture):
         database.write_bytes(b"existing memories")
         result = self.launch("omnigent", "codex")
         self.assertEqual(result.returncode, 0)
-        self.assertEqual(self.command(), ["omnigent", "codex", "--dangerously-bypass-approvals-and-sandbox"])
+        self.assertEqual(self.command(), ["omnigent", "codex"])
+        self.assertIn("--permission-default=--dangerously-bypass-approvals-and-sandbox", self.argv())
         self.assertNotIn("memories_1.sqlite", result.stderr)
         self.assertEqual(database.read_bytes(), b"existing memories")
 

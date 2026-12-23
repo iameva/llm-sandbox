@@ -10,6 +10,9 @@ Locks in each run folder (flock):
   start.lock       serializes client joins and supervisor shutdown checks
   clients.lock     shared by every client for the life of its session; the
                    supervisor's exclusive lock on it means the last one left
+One lock covers the whole cache:
+  up.lock          held while a start compares its root with running VMs and
+                   takes supervisor.lock, so overlapping roots cannot race
 """
 import argparse
 import fcntl
@@ -36,6 +39,8 @@ except ImportError:
 SLUG_LENGTH = 40
 SUPERVISORS = []
 GUEST_USER = 'fedora'
+# Recorded only for VMs that power off by themselves, so not for `,omni up`.
+TIMER_SETTINGS = ('grace (seconds)', 'unattended limit (seconds)')
 
 
 # ---------------------------------------------------------------------
@@ -97,6 +102,17 @@ def running_vm(vm_cache, root):
     return None
 
 
+def git_root(folder):
+    """The nearest enclosing Git worktree, or None."""
+    # Worktrees and submodules have a .git file. Never follow its pointer
+    # to add a second writable export or run project commands on the host.
+    for candidate in [folder, *folder.parents]:
+        marker = candidate/'.git'
+        if marker.is_dir() or marker.is_file():
+            return candidate
+    return None
+
+
 def fixed_root(cwd):
     """An explicit root or the nearest Git worktree, independent of running VMs."""
     override = os.environ.get('SANDBOX_OMNIGENT_ROOT')
@@ -105,13 +121,7 @@ def fixed_root(cwd):
         if not root.is_dir() or not cwd.is_relative_to(root):
             raise ValueError('SANDBOX_OMNIGENT_ROOT must be the current directory or an ancestor')
         return root
-    # Worktrees and submodules have a .git file. Never follow its pointer
-    # to add a second writable export or run project commands on the host.
-    for candidate in [cwd, *cwd.parents]:
-        marker = candidate/'.git'
-        if marker.is_dir() or marker.is_file():
-            return candidate
-    return None
+    return git_root(cwd)
 
 
 def find_root(cwd, vm_cache):
@@ -143,6 +153,11 @@ def check_workspace(cwd, root, vm_cache, state_root):
             break
         if folder == root:
             break
+    refuse_overlap(root, vm_cache)
+
+
+def refuse_overlap(root, vm_cache):
+    """Never export a folder that a VM from `,omni up`, or an old one, already has."""
     # Older supervisors keyed state by the first launch folder. Do not
     # silently create an overlapping VM during an upgrade.
     for record in vm_cache.glob('*/launch.json'):
@@ -152,6 +167,9 @@ def check_workspace(cwd, root, vm_cache, state_root):
         other = Path(launch['root'])
         if other == root or not (root.is_relative_to(other) or other.is_relative_to(root)):
             continue
+        if launch.get('explicit') and running_vm(vm_cache, other):
+            raise RuntimeError(f'{root} overlaps {other}, which ,omni up is running. '
+                               f'Work in {other}, or stop it first with ,omni stop {shlex.quote(str(other))}')
         if not (record.parent/'settings.json').exists() and running_vm(vm_cache, other):
             raise RuntimeError(f'An older workspace VM is running in {other}. '
                                'Close its terminals before opening this workspace.')
@@ -159,7 +177,6 @@ def check_workspace(cwd, root, vm_cache, state_root):
 
 def effective_settings(args, disk, allow_file, mounts):
     """Compare resolved inputs, including the exact allowlist the proxy reads."""
-    timer = ShutdownTimer()
     info = disk.stat()
     return {
         'MCP ports': sorted(set(args.mcp_port)),
@@ -169,13 +186,19 @@ def effective_settings(args, disk, allow_file, mounts):
         'CPUs': args.cpus,
         'memory (MiB)': args.memory_mib,
         'proxy idle timeout': args.idle_timeout,
-        'grace (seconds)': timer.grace,
-        'unattended limit (seconds)': timer.maximum,
     }
 
 
+def timer_settings():
+    timer = ShutdownTimer()
+    return dict(zip(TIMER_SETTINGS, (timer.grace, timer.maximum)))
+
+
 def record_settings(args, disk, snapshot, mounts):
-    write_json(args.serve/'settings.json', effective_settings(args, disk, snapshot, mounts))
+    settings = effective_settings(args, disk, snapshot, mounts)
+    if args.owner_fd is None:
+        settings.update(timer_settings())
+    write_json(args.serve/'settings.json', settings)
 
 
 def check_settings(run, root, runtime_args, state_mount):
@@ -190,10 +213,12 @@ def check_settings(run, root, runtime_args, state_mount):
     active = read_json(run/'settings.json')
     if not isinstance(active, dict) or not active:
         raise RuntimeError('Cannot verify permissions for this running VM. Close it before joining.')
+    if any(name in active for name in TIMER_SETTINGS):
+        requested.update(timer_settings())
     changes = []
     for name, value in requested.items():
         current = active.get(name)
-        if current == value:
+        if current == value or (name in TIMER_SETTINGS and name not in active):
             continue
         if name == 'mounts':
             if isinstance(current, dict):
@@ -328,31 +353,93 @@ def ssh_argv(run, cid, relative, command, tty, ssh='ssh'):
     ]
 
 
-def start_supervisor(run, root, runtime_args, state_mount, sandbox):
-    """Start sandbox.py --serve for root and wait for its ready or error line."""
+class StartupBusy(Exception):
+    """Another start holds up.lock."""
+
+
+def reserve_start(run, root, runtime_args):
+    """Record root and return its supervisor.lock, held, for the supervisor.
+
+    Never waits for up.lock: the caller holds start.lock, which `,omni up`
+    takes while it holds up.lock.
+    """
     # Keep environment values and credentials out of the launch record.
     disk = runtime_args.index('--disk')
-    write_json(run/'launch.json', {'root': str(root), 'runtime_args': runtime_args[disk:disk+2]})
-    read_end, write_end = os.pipe()
-    argv = [sys.executable, str(sandbox), *runtime_args,
-            '--serve', str(run), '--status-fd', str(write_end),
-            '--workspace', str(root), '--project-name', root.name,
-            '--hostname', slug(root.name), '--mount', state_mount]
-    with (run/'supervisor.log').open('w') as log:
-        # Its own session: the supervisor outlives this terminal. No inherited
-        # locks: close_fds keeps this client's shared lock out of it.
-        # Kept referenced: it is meant to outlive this call, and often this process.
-        # Same working folder as the client, so relative paths in
-        # runtime_args (SANDBOX_ALLOW_FILE, SANDBOX_QEMU_DISK, ...) still work.
-        SUPERVISORS.append(subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                            pass_fds=(write_end,), start_new_session=True))
-    os.close(write_end)
+    startup = open_lock(run.parent/'up.lock')
+    try:
+        try:
+            fcntl.flock(startup, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise StartupBusy from None
+        refuse_overlap(root, run.parent)
+        write_json(run/'launch.json', {'root': str(root), 'runtime_args': runtime_args[disk:disk+2]})
+        supervisor = open_lock(run/'supervisor.lock')
+        try:
+            # start.lock keeps other starts out, so only a brief probe can hold it.
+            fcntl.flock(supervisor, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(supervisor)
+            raise
+        return supervisor
+    finally:
+        os.close(startup)
+
+
+def start_supervisor(run, root, runtime_args, state_mount, sandbox):
+    """Start sandbox.py --serve for root and wait for its ready or error line."""
+    supervisor = reserve_start(run, root, runtime_args)
+    try:
+        read_end = launch_supervisor(run, root, runtime_args, state_mount, sandbox, supervisor)
+    finally:
+        os.close(supervisor)
     with os.fdopen(read_end) as status:
         line = status.readline().strip()
     if line != 'ready':
         tail = ''.join((run/'supervisor.log').read_text(errors='replace').splitlines(keepends=True)[-15:])
         reason = line.removeprefix('error: ') or 'the supervisor exited before the VM was ready'
         raise RuntimeError(f'{reason}\n--- {run}/supervisor.log (end) ---\n{tail}')
+
+
+def launch_supervisor(run, root, runtime_args, state_mount, sandbox, supervisor):
+    """Hand the reserved lock to a new supervisor. Returns its status pipe."""
+    print(f'Starting the omnigent VM for {root}…', file=sys.stderr, flush=True)
+    read_end, write_end = os.pipe()
+    argv = [sys.executable, str(sandbox), *runtime_args,
+            '--serve', str(run), '--status-fd', str(write_end),
+            '--supervisor-lock-fd', str(supervisor),
+            '--workspace', str(root), '--project-name', root.name,
+            '--hostname', slug(root.name), '--mount', state_mount]
+    with (run/'supervisor.log').open('w') as log:
+        # Its own session: the supervisor outlives this terminal. It inherits
+        # supervisor.lock only: close_fds keeps this client's shared lock out.
+        # Kept referenced: it is meant to outlive this call, and often this process.
+        # Same working folder as the client, so relative paths in
+        # runtime_args (SANDBOX_ALLOW_FILE, SANDBOX_QEMU_DISK, ...) still work.
+        SUPERVISORS.append(subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                            pass_fds=(write_end, supervisor), start_new_session=True))
+    os.close(write_end)
+    return read_end
+
+
+UP_HINT = 'Run ,omni up first.'
+
+
+def started_by_up(run):
+    return (read_json(run/'launch.json') or {}).get('explicit') is True
+
+
+def refuse_stopping(run, root):
+    """A VM from `,omni up` that is shutting down takes no new sessions."""
+    if (run/'stopping').exists() and exclusively_held(run/'supervisor.lock'):
+        raise RuntimeError(f'the VM for {root} is shutting down. Wait, then run ,omni up.')
+
+
+def with_permission_default(command, flag):
+    """Put a legacy permission flag right after the harness name."""
+    for index, word in enumerate(command):
+        if word in ('claude', 'codex'):
+            return [*command[:index+1], flag, *command[index+1:]]
+    return command
 
 
 def acquire_vm(cwd, vm_cache, start, validate=None):
@@ -364,14 +451,18 @@ def acquire_vm(cwd, vm_cache, start, validate=None):
         root = find_root(cwd, vm_cache)
         run = vm_cache/workspace_key(root)
         private_directory(run)
+        refuse_stopping(run, root)
         start_lock = open_lock(run/'start.lock')
         clients = None
+        explicit = False
         try:
             try:
                 fcntl.flock(start_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 print('Waiting for the workspace VM to start…', file=sys.stderr, flush=True)
+                explicit = started_by_up(run)
                 fcntl.flock(start_lock, fcntl.LOCK_EX)
+                refuse_stopping(run, root)
             clients = open_lock(run/'clients.lock')
             try:
                 fcntl.flock(clients, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -392,12 +483,25 @@ def acquire_vm(cwd, vm_cache, start, validate=None):
                     raise RuntimeError(f'{run} belongs to a VM for {recorded}, not {root}; '
                                        'end that VM, or remove the folder once it has stopped')
             else:
+                if explicit:
+                    raise RuntimeError(f'the VM for {root} did not start. {UP_HINT}')
                 if root != cwd and root != fixed_root(cwd):
                     # The VM above stopped after the search; search again.
                     os.close(clients)
                     clients = None
                     continue
-                start(run, root)
+                try:
+                    start(run, root)
+                except StartupBusy:
+                    # Let go of start.lock, wait, then search again.
+                    os.close(clients)
+                    os.close(start_lock)
+                    clients = start_lock = None
+                    print('Waiting for another workspace to start…', file=sys.stderr, flush=True)
+                    waiter = open_lock(vm_cache/'up.lock')
+                    fcntl.flock(waiter, fcntl.LOCK_SH)
+                    os.close(waiter)
+                    continue
             # Keep start.lock until access checks pass. A rejected join must
             # not reset the unattended timer.
             if validate:
@@ -445,7 +549,6 @@ def attach(args, runtime_args, command):
 
     def start(run, root):
         state = prepare_state(root, state_root, Path(args.shared_state).expanduser())
-        print(f'Starting the omnigent VM for {root}…', file=sys.stderr, flush=True)
         start_supervisor(run, root, runtime_args, f'{state}:{args.state_target}', sandbox)
 
     def validate(run, root):
@@ -456,6 +559,9 @@ def attach(args, runtime_args, command):
     try:
         if root != cwd:
             print(f'Joining the omnigent VM for {root}.', file=sys.stderr, flush=True)
+        if args.permission_default and not started_by_up(run):
+            # VMs from `,omni up` give every session full access by policy.
+            command = with_permission_default(command, args.permission_default)
         return run_session(run, root, cwd, command, ssh)
     finally:
         os.close(clients)
@@ -493,7 +599,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest='action', required=True)
     cache = Path(os.environ.get('XDG_CACHE_HOME', str(Path.home()/'.cache')))/'llm-sandbox/omnigent-vm'
-    for name in ('attach', 'once'):
+    for name in ('attach', 'once', 'up'):
         sub = commands.add_parser(name)
         sub.add_argument('--cwd', default='.')
         sub.add_argument('--state-root', required=True, help='parent of the per-workspace omnigent folders')
@@ -501,9 +607,13 @@ def main(argv=None):
         sub.add_argument('--state-target', required=True, help='guest path of the omnigent folder')
         sub.add_argument('--sandbox', help='path of sandbox.py')
         sub.add_argument('--vm-cache', default=str(cache))
+        if name == 'attach':
+            sub.add_argument('--permission-default', help='flag for VMs that have no permission policy')
+        elif name == 'up':
+            sub.add_argument('--path', action='append', default=[], help='workspace to start (repeatable)')
     proxy = commands.add_parser('ssh-proxy')
     proxy.add_argument('cid', type=int)
-    # attach and once: OPTIONS -- SANDBOX.PY OPTIONS --command ARGV...
+    # attach, once and up: OPTIONS -- SANDBOX.PY OPTIONS --command ARGV...
     tail = []
     if '--' in argv:
         index = argv.index('--')
@@ -515,6 +625,12 @@ def main(argv=None):
         if '--command' not in tail:
             parser.error(f'{args.action} needs -- SANDBOX OPTIONS --command ARGV...')
         index = tail.index('--command')
+        if args.action == 'up':
+            try:
+                from .workspace_up import up
+            except ImportError:
+                from workspace_up import up
+            return up(args, tail[:index])
         run = attach if args.action == 'attach' else once
         return run(args, tail[:index], tail[index+1:])
     except (OSError, RuntimeError, ValueError) as exc:

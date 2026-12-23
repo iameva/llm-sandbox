@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shlex
 import shutil
 import signal
@@ -23,7 +24,7 @@ import termios
 import time
 
 try:
-    from .workspace_control import ShutdownTimer, WorkspaceControl
+    from .workspace_control import OwnedControl, ShutdownTimer, WorkspaceControl
     from .sandbox_guest import ZSH_SETTINGS, seed_zshrc
     from .proxy_process import Processes
     from .network_relay import MCP_ADDRESS
@@ -32,7 +33,7 @@ try:
     from .runtime_support import (bounded_integer, disk_cache, private_directory, replace_file,
                                   write_size, read_report, finish_artifacts, prune_artifacts, validate_base_image)
 except ImportError:
-    from workspace_control import ShutdownTimer, WorkspaceControl
+    from workspace_control import OwnedControl, ShutdownTimer, WorkspaceControl
     from sandbox_guest import ZSH_SETTINGS, seed_zshrc
     from proxy_process import Processes
     from network_relay import MCP_ADDRESS
@@ -221,6 +222,19 @@ def make_ssh_keys(directory):
     (directory/'known_hosts').write_text(f'llm-sandbox {host_public[0]} {host_public[1]}\n')
 
 
+def owner_gone(fd):
+    """True once the `,omni up` process has closed its end or died."""
+    return bool(select.select([fd], [], [], 0)[0])
+
+
+def stop_on_sigterm():
+    """A forced stop still runs the cleanup below, once and uninterrupted."""
+    def stop(signum, frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise KeyboardInterrupt('forced shutdown')
+    signal.signal(signal.SIGTERM, stop)
+
+
 def egress_probe(allowlist_text):
     """An allowlisted name for the guest's positive egress check, or None."""
     for raw in allowlist_text.splitlines():
@@ -319,6 +333,9 @@ def argument_parser():
                              'after the last local client leaves and the grace period expires')
     parser.add_argument('--status-fd', type=int,
                         help='with --serve: write "ready" or "error: ..." to this descriptor')
+    parser.add_argument('--owner-fd', type=int,
+                        help='with --serve: run until this pipe closes, without idle timers')
+    parser.add_argument('--supervisor-lock-fd', type=int, help='with --serve: supervisor.lock, already held')
     parser.add_argument('--hostname', type=valid_hostname, help='guest hostname (default sandbox)')
     parser.add_argument('--project-name',
                         help='also show the workspace at /work/NAME in the guest and start the command there')
@@ -369,8 +386,13 @@ def main():
                 raise ValueError('--serve cannot be combined with --batch, --verify or --vm-dir')
             args.serve = args.serve.resolve()
             settings['serve'] = True
-        elif args.status_fd is not None:
-            raise ValueError('--status-fd needs --serve')
+            if args.owner_fd is not None:
+                settings['explicit'] = True
+            for fd in (args.owner_fd, args.supervisor_lock_fd):
+                if fd is not None:
+                    os.set_inheritable(fd, False)
+        elif any(fd is not None for fd in (args.status_fd, args.owner_fd, args.supervisor_lock_fd)):
+            raise ValueError('--status-fd, --owner-fd and --supervisor-lock-fd need --serve')
         disk = args.disk.resolve(strict=True)
         workspace = args.workspace.resolve(strict=True)
         allow = args.allow_file.resolve(strict=True)
@@ -454,15 +476,20 @@ def main():
     print(f'Writable workspace: {workspace}\nPrivate run artifacts: {base}', flush=True)
     try:
         if args.serve:
-            timer = ShutdownTimer()
+            timer = ShutdownTimer() if args.owner_fd is None else None
+            if args.owner_fd is not None:
+                stop_on_sigterm()
             private_directory(args.serve)
-            supervisor_lock = os.open(args.serve/'supervisor.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            supervisor_lock = args.supervisor_lock_fd
+            if supervisor_lock is None:
+                supervisor_lock = os.open(args.serve/'supervisor.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
             try:
                 fcntl.flock(supervisor_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise RuntimeError('a supervisor already runs for this workspace VM')
             clients_lock = os.open(args.serve/'clients.lock', os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-            (args.serve/'vm.json').unlink(missing_ok=True)
+            for name in ('vm.json', 'stopping'):
+                (args.serve/name).unlink(missing_ok=True)
             make_ssh_keys(args.serve/'ssh')
             vsock = reserve_cid(int(hashlib.sha256(str(args.serve).encode()).hexdigest()[:8], 16))
         for mount in settings['mounts']:
@@ -531,13 +558,18 @@ def main():
         shutil.copyfile(Path(__file__).with_name('network_relay.py'), source/'network_relay.py')
         shutil.copyfile(Path(__file__).with_name('guest_egress.py'), source/'guest_egress.py')
         serve_files = []
+        if args.serve or args.verify_image:
+            # The image check runs the hook against the image's own Omnigent.
+            shutil.copyfile(Path(__file__).with_name('omnigent_full_access.py'), source/'omnigent_full_access.py')
+            serve_files = ['omnigent_full_access.py']
         if args.serve:
             shutil.copyfile(Path(__file__).with_name('sandbox_enter.py'), source/'sandbox_enter.py')
             for name in ('omnigent_status.py', 'omnigent_claude.py'):
                 shutil.copyfile(Path(__file__).with_name(name), source/name)
             shutil.copyfile(args.serve/'ssh'/'client_ed25519.pub', source/'ssh_client.pub')
             shutil.copyfile(args.serve/'ssh'/'host_ed25519', source/'ssh_host_ed25519')
-            serve_files = ['sandbox_enter.py', 'omnigent_status.py', 'omnigent_claude.py', 'ssh_client.pub', 'ssh_host_ed25519']
+            serve_files += ['sandbox_enter.py', 'omnigent_status.py', 'omnigent_claude.py',
+                            'ssh_client.pub', 'ssh_host_ed25519']
         for asset in settings['assets']:
             shutil.copyfile(asset['source'], source/asset['seed'])
         seed = base/'seed.iso'
@@ -601,6 +633,10 @@ def main():
             write_size(report_dir, os.get_terminal_size(sys.stdin.fileno()))
         if not (args.batch or args.verify):
             print('Starting sandbox…', flush=True)
+        if args.owner_fd is not None:
+            control = OwnedControl(args.serve, clients_lock, report_dir)
+            if owner_gone(args.owner_fd):
+                raise RuntimeError('startup cancelled')
         # Keep the state locked if the launcher is killed before QEMU exits.
         # A supervisor's lock also stays held until QEMU is gone, so no new
         # supervisor starts beside a VM that is still shutting down.
@@ -618,7 +654,10 @@ def main():
             if (report_dir/'ready').exists() and batch_deadline is None:
                 batch_deadline = time.monotonic()+command_timeout if command_timeout else float('inf')
                 if args.serve:
-                    control = WorkspaceControl(args.serve, clients_lock, report_dir, timer)
+                    if args.owner_fd is None:
+                        control = WorkspaceControl(args.serve, clients_lock, report_dir, timer)
+                    else:
+                        control.ready = True
                     vm_info = args.serve/'vm.json.tmp'
                     vm_info.write_text(json.dumps({'cid': vsock[1], 'pid': os.getpid(), 'run': str(base)}))
                     vm_info.rename(args.serve/'vm.json')
@@ -629,8 +668,13 @@ def main():
                         except OSError:
                             pass  # The starting client has gone; the lock check below still applies.
                         status = None
-                    print(f'Workspace VM ready. Grace {timer.grace}s, unattended limit {timer.maximum}s.', flush=True)
-            if control and stopping is None and control.poll():
+                    limits = f'Grace {timer.grace}s, unattended limit {timer.maximum}s.' if timer else 'No idle limit.'
+                    print(f'Workspace VM ready. {limits}', flush=True)
+            if args.owner_fd is not None and stopping is None and owner_gone(args.owner_fd):
+                control.begin_stop()
+            if control and stopping is None and (control.stopping or control.poll()):
+                if args.owner_fd is not None and not control.ready:
+                    raise RuntimeError('startup cancelled')
                 print('Workspace shutdown requested or timer expired. Powering off.', flush=True)
                 (args.serve/'vm.json').unlink(missing_ok=True)
                 replace_file(report_dir, 'stop', b'stop')
@@ -669,6 +713,9 @@ def main():
                 pass  # The waiting client has gone.
         return 2
     finally:
+        if args.owner_fd is not None:
+            # A forced stop that arrives now must not interrupt the cleanup.
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if status:
             try:
                 status.close()
@@ -717,6 +764,8 @@ def main():
         print(f'\n{artifacts}. Workspace edits persist. {persistence}.')
         # Release start.lock last so a waiting client sees the completed shutdown.
         if supervisor_lock is not None:
+            if args.owner_fd is not None:
+                (args.serve/'stopping').unlink(missing_ok=True)
             os.close(supervisor_lock)
         if control:
             control.close()

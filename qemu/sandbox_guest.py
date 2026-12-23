@@ -239,6 +239,11 @@ def project_folder(root, relative):
     return directory
 
 
+def guest_path(home):
+    return (f'{home}/.cargo/bin:{home}/.local/bin:{home}/.opencode/bin:'
+            f'{home}/.bun/bin:/usr/local/bin:/usr/bin:/bin')
+
+
 def session():
     user = pwd.getpwuid(1000)
     config = json.loads(Path('/mnt/seed/session.json').read_text())
@@ -274,6 +279,12 @@ def session():
         workdir = Path('/workspace')
     if config.get('serve'):
         setup_ssh(user)
+    # ,omni up: every session gets full access, whatever mode Omnigent stored.
+    explicit = config.get('serve') and config.get('explicit')
+    if explicit:
+        import omnigent_full_access
+        omnigent_full_access.write_policies(Path('/etc'))
+        omnigent_full_access.install_hook('/mnt/seed/omnigent_full_access.py', guest_path(user.pw_dir))
     # Needs root: nftables, port 53 and the resolver. Without it, only
     # clients that honour HTTPS_PROXY reach the network, as before.
     try:
@@ -298,8 +309,7 @@ def session():
         'HOME': user.pw_dir,
         'USER': user.pw_name,
         'LOGNAME': user.pw_name,
-        'PATH': f'{user.pw_dir}/.cargo/bin:{user.pw_dir}/.local/bin:{user.pw_dir}/.opencode/bin:'
-                f'{user.pw_dir}/.bun/bin:/usr/local/bin:/usr/bin:/bin',
+        'PATH': guest_path(user.pw_dir),
         # Browsers baked into the image, shared and read-only. A project on
         # another Playwright version points this under /workspace instead.
         'PLAYWRIGHT_BROWSERS_PATH': '/opt/ms-playwright',
@@ -328,11 +338,17 @@ def session():
             if failed:
                 raise RuntimeError('shared state does not support SQLite WAL mapping ('+', '.join(failed)+'); '
                                    'update the host launcher and virtiofsd')
-            from omnigent_status import start
-            if config.get('mcp_ports'):
+            from omnigent_status import start, start_explicit
+            if explicit or config.get('mcp_ports'):
                 environment['OMNIGENT_CLAUDE_PATH'] = str(ENTER.with_name('omnigent-claude'))
-            write_session(environment, workdir)
-            forwards.callback(start(environment, mounts))
+            if explicit:
+                # Before write_session, which lets sessions join.
+                full_access = omnigent_full_access.check_hook(environment)
+                forwards.callback(start_explicit(environment, mounts, full_access))
+                write_session(environment, workdir)
+            else:
+                write_session(environment, workdir)
+                forwards.callback(start(environment, mounts))
             Path('/mnt/report/ready').write_text('ready')
             print(f'\nWorkspace VM ready. {workdir} is the writable host directory. '
                   'Sessions arrive over SSH; this console takes no input.\n', flush=True)

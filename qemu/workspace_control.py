@@ -47,7 +47,7 @@ class ShutdownTimer:
 def guest_status(report_dir):
     """Accept only fresh, bounded status fields from the guest-writable export."""
     unknown = dict(activity='unknown', connection='unknown', server='', login='unknown',
-                   tasks=None, harnesses=[])
+                   tasks=None, harnesses=[], full_access='unknown')
     try:
         row = read_report(report_dir/'omnigent-status.json')
         if not isinstance(row, dict):
@@ -60,7 +60,8 @@ def guest_status(report_dir):
 
     result = unknown.copy()
     for key, choices in [('connection', ('online', 'offline', 'local')),
-                         ('activity', ('active', 'idle')), ('login', ('verified', 'required'))]:
+                         ('activity', ('active', 'idle')), ('login', ('verified', 'required')),
+                         ('full_access', ('active', 'failed'))]:
         if row.get(key) in choices:
             result[key] = row[key]
     tasks = row.get('tasks')
@@ -207,3 +208,31 @@ class WorkspaceControl:
             if not self.stopping:
                 fcntl.flock(self.clients_lock, fcntl.LOCK_UN)
                 fcntl.flock(self.start_lock, fcntl.LOCK_UN)
+
+
+class OwnedControl(WorkspaceControl):
+    """Control for a VM from `,omni up`: no timers, and stop always works.
+
+    Terminal and activity counts are information only. The listener opens
+    before the guest is ready, so a stop also cancels startup.
+    """
+
+    def __init__(self, run, clients_lock, report_dir):
+        super().__init__(run, clients_lock, report_dir, None)
+        self.marker = run/'stopping'
+        self.ready = False
+
+    def begin_stop(self):
+        self.stopping = True
+        self.marker.touch(mode=0o600)
+
+    def update(self, action):
+        if action is None:
+            return None
+        if action in (b'stop', b'force'):
+            self.begin_stop()
+        # Count through /proc only. Testing the lock would look like a
+        # shutdown to a client that attaches at the same moment.
+        return {**guest_status(self.report_dir), 'clients': _client_count(self.clients_lock) or 0,
+                'uptime': int(time.monotonic()-self.started), 'remaining': None,
+                'stopping': self.stopping, 'ready': self.ready, 'explicit': True}

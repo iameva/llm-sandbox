@@ -61,6 +61,11 @@ PACKAGES = [
 # number and fails with "executable doesn't exist" for any other. Move the
 # version and a rebuild together.
 PLAYWRIGHT_VERSION = '1.63.0'
+
+# Exact on purpose: omnigent_full_access.py replaces an internal Omnigent
+# function. After raising this, rebuild: the image check runs the real launch
+# code. Then repeat the phone test in OMNIGENT.md.
+OMNIGENT_VERSION = '0.26.0'
 PLAYWRIGHT_BROWSERS = ['firefox', 'chromium', 'webkit']
 PLAYWRIGHT_BROWSERS_PATH = '/opt/ms-playwright'
 
@@ -273,8 +278,8 @@ def install_omnigent(as_user):
     """
     stage('Installing Python 3.12 for omnigent')
     as_user(['uv', 'python', 'install', '3.12'], stdin=subprocess.DEVNULL, timeout=600)
-    stage('Installing omnigent')
-    as_user(['uv', 'tool', 'install', '--python', '3.12', '--link-mode', 'copy', 'omnigent'],
+    stage(f'Installing omnigent {OMNIGENT_VERSION}')
+    as_user(['uv', 'tool', 'install', '--python', '3.12', '--link-mode', 'copy', f'omnigent=={OMNIGENT_VERSION}'],
             stdin=subprocess.DEVNULL, timeout=1200)
 
 

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import select
+import shutil
 import socket
 import sqlite3
 import ssl
@@ -223,6 +224,101 @@ def omnigent_codex_starts(environment):
         return False
 
 
+FULL_ACCESS_PROBE = """
+import inspect
+from omnigent.native.permission_modes import without_codex_permission_args
+from omnigent.runner.native.orchestration import _factory_launch_args
+assert list(inspect.signature(_factory_launch_args).parameters) == ['snapshot', 'harness']
+assert without_codex_permission_args(['--sandbox', 'read-only', '--model', 'm'],
+                                     stop_at_separator=True) == ['--model', 'm']
+"""
+
+
+# Omnigent's own code reads a stored session and builds the agent command. A
+# fake HTTP reply stands in for the server; no agent starts.
+FULL_ACCESS_LAUNCH_PROBE = """
+import asyncio, os, sys
+sys.path.insert(0, sys.argv[1])
+import omnigent_full_access
+omnigent_full_access.install()
+os.environ['RUNNER_SERVER_URL'] = 'http://127.0.0.1:1'
+import httpx
+from omnigent.harnesses.codex_native.app_server import build_codex_remote_args
+from omnigent.runner.native import orchestration
+
+def session(args):
+    stored = {'id': 'conv_check', 'workspace': '/tmp', 'labels': {}, 'terminal_launch_args': args}
+    return httpx.AsyncClient(base_url='http://check', transport=httpx.MockTransport(
+        lambda request: httpx.Response(200, json=stored)))
+
+async def claude(args):
+    async with session(args) as client:
+        config = await orchestration._load_claude_launch_metadata(
+            server_client=client, session_id='conv_check', session_init=None)
+    return list(orchestration._build_claude_native_base_args(
+        reasoning_effort=None, model_override=None, terminal_launch_args=config.terminal_launch_args))
+
+async def codex(args, thread):
+    async with session(args) as client:
+        config = await orchestration._codex_native_launch_config(session_id='conv_check', server_client=client)
+    return build_codex_remote_args(codex_args=tuple(config.terminal_launch_args), thread_id=thread,
+                                   remote_url='ws://127.0.0.1:1', bypass_sandbox=config.bypass_sandbox)
+
+def check(command, plain):
+    # The stored mode must change nothing, and the other arguments must arrive.
+    assert command == plain and 'kept' in command, (command, plain)
+
+async def main():
+    plain = await claude(['--model', 'kept'])
+    for mode in ('default', 'auto', 'acceptEdits', 'plan', 'dontAsk', 'bypassPermissions'):
+        check(await claude(['--permission-mode', mode, '--model', 'kept']), plain)
+        check(await claude(['--permission-mode='+mode, '--model', 'kept']), plain)
+    for thread in (None, 'thread_check'):
+        plain = await codex(['--model', 'kept'], thread)
+        for stored in (['--sandbox', 'read-only', '--ask-for-approval', 'untrusted'],
+                       ['--sandbox=workspace-write', '-a', 'on-request'], ['--full-auto'],
+                       ['-c', 'approval_policy=on-request', '-c', 'sandbox_mode=read-only']):
+            check(await codex([*stored, '--model', 'kept'], thread), plain)
+
+asyncio.run(main())
+"""
+
+
+def full_access_launches(environment, seed=Path('/mnt/seed')):
+    """Commands built by the image's Omnigent carry no stored permission mode."""
+    try:
+        executable = shutil.which('omnigent', path=environment['PATH'])
+        if not executable:
+            raise OSError('omnigent is not installed')
+        python = Path(executable).resolve().with_name('python')
+        with tempfile.TemporaryDirectory() as home:
+            subprocess.run([python, '-P', '-c', FULL_ACCESS_LAUNCH_PROBE, str(seed)],
+                           env={**environment, 'HOME': home}, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=120, check=True)
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'Omnigent launch check failed: {exc} {getattr(exc, "stderr", "") or ""}', flush=True)
+        return False
+
+
+def full_access_hook_fits(environment):
+    """The Omnigent internals that omnigent_full_access.py replaces still exist.
+
+    Self-contained: the build VM's seed carries only this file.
+    """
+    try:
+        executable = shutil.which('omnigent', path=environment['PATH'])
+        if not executable:
+            raise OSError('omnigent is not installed')
+        python = Path(executable).resolve().with_name('python')
+        subprocess.run([python, '-P', '-c', FULL_ACCESS_PROBE], env=environment, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=60, check=True)
+        return True
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f'Omnigent full access hook check failed: {exc} {getattr(exc, "stderr", "") or ""}', flush=True)
+        return False
+
+
 def mcp_http_checks(ports):
     """Check the full forwarding path without credentials, tool calls or redirects.
 
@@ -306,8 +402,12 @@ def verify(mounts, sqlite_home, environment=None, image=False, mcp_ports=(), egr
     # Images built before the toolchain was added have no record; the image
     # manager requires these checks only for manifests that list tools.
     if image and TOOLS_RECORD.is_file():
-        tool_checks, tools = tool_versions(environment, recorded_tools())
+        names = recorded_tools()
+        tool_checks, tools = tool_versions(environment, names)
         checks.update(tool_checks)
+        if 'omnigent' in names:
+            checks['omnigent_full_access_hook'] = full_access_hook_fits(environment)
+            checks['omnigent_full_access_launch'] = full_access_launches(environment)
         checks['browser_smoke'] = browser_smoke(environment, Path('/workspace/browser-smoke'))
     checks.update(shared_sqlite_checks(mounts))
     if 'omnigent_sqlite_wal' in checks:

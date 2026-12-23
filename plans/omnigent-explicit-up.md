@@ -1,6 +1,7 @@
 # Start Omnigent workspaces explicitly with `,omni up`
 
-Planned 2026-12-23. Nothing built. Once phase 3 lands, this supersedes the
+Phase 1 built 2026-12-23, not yet booted on a KVM host. Phase 0 and phase 2
+need the host and a phone. Once phase 3 lands, this supersedes the
 workspace startup, shutdown, permission and restart rules in
 [omnigent-daily-use.md](omnigent-daily-use.md) and
 [omnigent-workspace-vm.md](omnigent-workspace-vm.md).
@@ -83,8 +84,10 @@ Replace `,omni restart` with `,omni stop` followed by `,omni up`.
   If any other workspace state folder already uses that name, running or
   not, add a short suffix from the workspace key. For simultaneous first
   starts, give the plain name to the first path in sorted order.
-- If two existing workspaces already share a name, add the suffix to the one
-  started later, while it is stopped, and keep it. Never change a host ID
+- If two existing workspaces already share a name, the first state key in
+  sorted order keeps it. The other gets a suffix at its next start and keeps
+  it. If the first starts while the other runs, the first gets the suffix.
+  Never change a host ID
   or rename a running host. Show the phone label and full path in the
   terminal.
 - Save no list of paths, startup options for later launches or ownership
@@ -92,7 +95,8 @@ Replace `,omni restart` with `,omni stop` followed by `,omni up`.
   files needed to manage live VMs. Discover running VMs using their locks.
 - Deduplicate identical roots. Reject missing directories and overlapping
   roots in either direction before starting any VM. Serialize the overlap
-  check and reservation across concurrent invocations.
+  check and reservation across concurrent invocations, including legacy
+  launches. Do not hold that lock while a VM boots.
 - Report already running workspaces and skip them without taking ownership.
   If all are already up, exit successfully. Launch the rest in parallel.
   Report failures with logs and keep successful VMs running. Exit nonzero
@@ -124,7 +128,8 @@ Replace `,omni restart` with `,omni stop` followed by `,omni up`.
   at boot before local agents join. Allow shell and login access even if
   offline. Recheck every ten seconds. Reuse a live daemon and let it
   reconnect. Handle login after local-only startup without leaving a
-  duplicate daemon. Distinguish VM readiness from server confirmation.
+  duplicate daemon. Start another daemon if the live one serves a different
+  server. Distinguish VM readiness from server confirmation.
 - In `qemu/sandbox_guest.py`, stop retries before running `omnigent stop`
   as the guest user. Give it up to 20 seconds before continuing power-off,
   including when the server is unreachable.
@@ -156,6 +161,8 @@ Load the module when Omnigent's Python starts, without editing its installed
 files. It depends on an internal function, so an Omnigent update can break
 it. If the function is missing or its signature changed, fail the image
 check, and report it in `,omni doctor`. Never start with prompts silently.
+Pin Omnigent in the image. Make the image check build the Claude and Codex
+commands with Omnigent's real code for every stored mode.
 
 Remove the per-command permission defaults for workspace launches from
 `sandbox-run.sh`. Add no bypass flags anywhere. The policies exist only in
@@ -176,6 +183,9 @@ code, by running the agents directly, not through a live Omnigent session:
 Codex `requirements.toml` did not solve this. An `allow` hook for Claude is
 not needed once part 3 removes the mode.
 
+Omnigent Factory role sessions, which normally require approval, also get
+full access. Codex's collaboration mode Plan is separate and is not removed.
+
 Changing the mode inside a running session still works, for example to
 Plan. The next start returns to full access. Explicit deny rules in Claude
 settings still apply. Omnigent's own approval policies are separate; check
@@ -190,8 +200,8 @@ allowlist and explicit MCP forwards in force.
 
 Keep `/work` root-owned and unwritable by `fedora` so Omnigent cannot
 create a sibling worktree for `/work/NAME`. Leave the web worktree option
-off. Select `qemu/omnigent_claude.py` even without MCP ports. Disable
-`EnterWorktree` and reject explicit worktree launches. Preserve unrelated
+off. Select `qemu/omnigent_claude.py` even without MCP ports. Deny
+`EnterWorktree` in the managed Claude policy and reject explicit worktree launches. Preserve unrelated
 arguments and the existing MCP behavior.
 
 This prevents common automatic worktree launches. A nested repository may

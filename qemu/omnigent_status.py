@@ -11,6 +11,10 @@ from urllib.parse import urlsplit
 
 POLL_SECONDS = 5
 RETRY_SECONDS = 60
+# VMs started by ,omni up exist to be reachable, so they retry sooner.
+EXPLICIT_RETRY_SECONDS = 10
+START_SECONDS = 15
+STOP_SECONDS = 20
 HARNESS_MOUNTS = {
     'claude': '.claude',
     'codex': '.config/codex',
@@ -124,7 +128,44 @@ def publish(folder, report):
             pending.unlink(missing_ok=True)
 
 
-def monitor(environment, mounts, stop, folder=Path('/mnt/report')):
+def missing_host(payload, server):
+    """True when no live daemon serves, or may serve, this server.
+
+    Two daemons for one server disconnect each other, so an unknown state or
+    address counts as serving it, and so does the same host name with another
+    scheme or port. A daemon that stays connected to a previous
+    server keeps its sessions and does not count.
+    """
+    rows = payload.get('daemons') if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return False
+    def host(url):
+        return urlsplit(server_origin(str(url or ''))).hostname
+
+    wanted = host(server)
+    return not any(row.get('process') != 'offline' and row.get('target') != 'local'
+                   and host(row.get('server_url')) in (None, wanted) for row in rows)
+
+
+def start_host(server, options):
+    """Start or reuse the native background host. Returns True if login is required.
+
+    The command waits up to 30 seconds for registration. Ending it sooner
+    leaves the daemon running, and the daemon reconnects by itself.
+    """
+    try:
+        result = subprocess.run(['omnigent', 'host', '--background', '--non-interactive',
+                                 '--no-open', '--server', server],
+                                timeout=START_SECONDS, **{**options, 'stderr': subprocess.STDOUT},
+                                stdout=subprocess.PIPE)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    output = result.stdout or b''
+    return result.returncode != 0 and (b'omnigent login' in output or b'401' in output)
+
+
+def monitor(environment, mounts, stop, folder=Path('/mnt/report'), explicit=False,
+            full_access='unknown', attempted=None):
     home = Path(environment['HOME'])
     targets = {item['target'] for item in mounts}
     available = [name for name, mount in HARNESS_MOUNTS.items()
@@ -132,16 +173,30 @@ def monitor(environment, mounts, stop, folder=Path('/mnt/report')):
     options = dict(env=environment, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     # Give the first interactive session a chance to start its own daemon.
     # Shell-only launches get a background host after two status polls.
-    retry = time.monotonic() + 2 * POLL_SECONDS
+    # Explicit VMs start the host before any session can join.
+    retry = time.monotonic() + (0 if explicit else 2 * POLL_SECONDS)
+    login_required = False
     while not stop.is_set():
         server = ''
+        payload = None
         try:
             server = configured_server(home)
+            # --sessions sends one request per old session, 13 seconds for 28 of
+            # them. Only the shutdown timers need that, and explicit VMs have none.
+            sessions = [] if explicit else ['--sessions']
             output = subprocess.check_output(
-                ['omnigent', 'host', 'status', '--all', '--sessions', '--json'], timeout=12, **options)
-            report = summarize(json.loads(output), server)
+                ['omnigent', 'host', 'status', '--all', *sessions, '--json'], timeout=12, **options)
+            payload = json.loads(output)
         except (OSError, ValueError, ImportError, subprocess.SubprocessError):
-            report = summarize(None, server)
+            pass
+        report = summarize(payload, server)
+        if explicit:
+            if report['connection'] == 'online':
+                login_required = False
+            elif login_required and report['login'] == 'unknown':
+                report['login'] = 'required'
+            # An empty session list means "not requested" here, not "idle".
+            report.update(full_access=full_access, activity='unknown', tasks=None)
         report.update(timestamp=time.time(), harnesses=available)
         try:
             publish(folder, report)
@@ -149,15 +204,29 @@ def monitor(environment, mounts, stop, folder=Path('/mnt/report')):
             pass  # The supervisor treats missing or stale reports as unknown.
         # Use the same daemon registry as native run, codex and claude.
         # Never restart a live daemon while it is reconnecting.
-        if (server and report['connection'] == 'offline' and report['activity'] == 'idle'
-                and time.monotonic() >= retry and not stop.is_set()):
-            retry = time.monotonic() + RETRY_SECONDS
-            try:
-                subprocess.run(['omnigent', 'host', '--background', '--non-interactive',
-                                '--no-open', '--server', server],
-                               stdout=subprocess.DEVNULL, timeout=15, **options)
-            except (OSError, subprocess.SubprocessError):
-                pass
+        if explicit:
+            # A local-only daemon does not count, even with active sessions:
+            # the user may have signed in after it started.
+            wanted = server and full_access != 'failed' and missing_host(payload, server)
+        else:
+            wanted = server and report['connection'] == 'offline' and report['activity'] == 'idle'
+        if wanted and time.monotonic() >= retry and not stop.is_set():
+            if explicit:
+                login_required = start_host(server, options)
+                retry = time.monotonic() + EXPLICIT_RETRY_SECONDS
+            else:
+                retry = time.monotonic() + RETRY_SECONDS
+                try:
+                    subprocess.run(['omnigent', 'host', '--background', '--non-interactive',
+                                    '--no-open', '--server', server],
+                                   stdout=subprocess.DEVNULL, timeout=15, **options)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            if attempted and not attempted.is_set():
+                attempted.set()
+                continue  # Report the result without waiting for the next poll.
+        if attempted:
+            attempted.set()
         stop.wait(POLL_SECONDS)
 
 
@@ -166,3 +235,27 @@ def start(environment, mounts):
     stop = threading.Event()
     threading.Thread(target=monitor, args=(environment, mounts, stop), daemon=True).start()
     return stop.set
+
+
+def start_explicit(environment, mounts, full_access, folder=Path('/mnt/report')):
+    """Try to start the host before sessions join; return the shutdown callback.
+
+    An unreachable server or missing login delays boot by START_SECONDS at most.
+    """
+    stop, attempted = threading.Event(), threading.Event()
+    thread = threading.Thread(target=monitor, args=(environment, mounts, stop, folder),
+                              kwargs=dict(explicit=True, full_access=full_access, attempted=attempted),
+                              daemon=True)
+    thread.start()
+    attempted.wait(START_SECONDS)
+
+    def finish():
+        # End retries first, or a start still in progress could outlive the stop.
+        stop.set()
+        thread.join(START_SECONDS + 1)
+        try:
+            subprocess.run(['omnigent', 'stop'], env=environment, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=STOP_SECONDS)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f'Omnigent did not stop cleanly ({type(exc).__name__}). Continuing power-off.', flush=True)
+    return finish

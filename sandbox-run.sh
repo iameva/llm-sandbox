@@ -21,6 +21,8 @@
 #   --model MODEL    Override the profile model for this launch.
 #   --mcp-port PORT  Expose a host loopback MCP server (repeatable).
 #   --no-host-mcp    Disable host MCP forwarding, ignoring SANDBOX_MCP_PORTS.
+#   --up             omnigent only: start workspace VMs and keep them running from
+#                    this terminal. The remaining arguments are folders.
 # --no-host-mcp conflicts with --mcp-port. Forwarding is disabled by default.
 # Native harness options (including pi's --no-mcp) pass through untouched.
 # Sessions remain in the harness directory when the backend changes.
@@ -89,6 +91,7 @@ BACKEND="${SANDBOX_BACKEND:-}"
 MODEL_OVERRIDE="${SANDBOX_MODEL:-}"
 MCP_PORTS=()
 NO_HOST_MCP=0
+UP=0
 if [[ "$AGENT" == "deepseek-claude" ]]; then
     AGENT=claude
     BACKEND="${BACKEND:-deepseek}"
@@ -116,6 +119,10 @@ while [[ $# -gt 0 ]]; do
             shift ;;
         --no-host-mcp)
             NO_HOST_MCP=1
+            shift ;;
+        --up)
+            [[ "$AGENT" == omnigent ]] || die "--up is only for omnigent"
+            UP=1
             shift ;;
         *) break ;;
     esac
@@ -299,6 +306,19 @@ configure_agent() {
     esac
 }
 
+if [[ "$UP" == "1" ]]; then
+    [[ "${SANDBOX_BATCH:-0}" != "1" && "${SANDBOX_CHECK:-}" != "1" ]] ||
+        die "--up cannot be combined with batch or check mode"
+    # The remaining arguments are folders, never options for an agent.
+    UP_PATHS=()
+    [[ "${1:-}" != "--" ]] || shift
+    for folder in "$@"; do
+        [[ "$folder" != -* ]] || die "unknown ,omni up option: $folder (write ./$folder for a folder)"
+        UP_PATHS+=(--path "$folder")
+    done
+    set --
+fi
+
 # Resolve the profile before creating mounts. The helper emits NUL-delimited
 # records, never shell code. A private temporary file preserves its exit status.
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -344,10 +364,11 @@ for ((i=0; i<${#backend_records[@]}; i+=2)); do
 done
 unset backend_records value
 
+PERMISSION_DEFAULT=""
 # Pass permissions through Omnigent so it also applies them to the Codex
 # app-server thread. Keep any explicit permission choice from the caller.
 omnigent_permission_default() {
-    local harness=$1 arg
+    local harness=$1 arg flag
     shift
     for arg in "$@"; do
         case "$harness:$arg" in
@@ -358,9 +379,15 @@ omnigent_permission_default() {
         esac
     done
     case "$harness" in
-        claude) CMD+=(--dangerously-skip-permissions) ;;
-        codex) CMD+=(--dangerously-bypass-approvals-and-sandbox) ;;
+        claude) flag=--dangerously-skip-permissions ;;
+        codex) flag=--dangerously-bypass-approvals-and-sandbox ;;
     esac
+    if [[ "${SANDBOX_OMNIGENT_VM:-workspace}" == "workspace" && "${SANDBOX_BATCH:-0}" != "1" ]]; then
+        # workspace_vm.py adds it only when the VM has no permission policy.
+        PERMISSION_DEFAULT="$flag"
+    else
+        CMD+=("$flag")
+    fi
 }
 
 # Everything below appends to ENVS, so it must stay after
@@ -435,6 +462,7 @@ if [[ "$AGENT" == "omnigent" ]]; then
         workspace|single) ;;
         *) die "SANDBOX_OMNIGENT_VM must be workspace or single" ;;
     esac
+    [[ "$UP" != "1" || "$OMNIGENT_VM" == "workspace" ]] || die ",omni up needs SANDBOX_OMNIGENT_VM=workspace"
 fi
 OMNIGENT_STATE_TARGET="${HOME_IN_SANDBOX}/.omnigent"
 
@@ -462,9 +490,17 @@ if [[ "$OMNIGENT_VM" == "workspace" ]]; then
     # state and host name as the workspace VM.
     action=attach
     [[ "$VERIFY" == "1" || "${SANDBOX_BATCH:-0}" == "1" ]] && action=once
+    options=()
+    if [[ "$UP" == "1" ]]; then
+        action=up
+        options=(${UP_PATHS[@]+"${UP_PATHS[@]}"})
+        CMD=(true)
+    elif [[ -n "$PERMISSION_DEFAULT" ]]; then
+        options=("--permission-default=$PERMISSION_DEFAULT")
+    fi
     qargv=(python3 "${qemu_runner%/*}/workspace_vm.py" "$action" --cwd "$PWD"
            --state-root "$ROOT/omnigent-workspaces" --shared-state "$ROOT/omnigent"
-           --state-target "$OMNIGENT_STATE_TARGET" --
+           --state-target "$OMNIGENT_STATE_TARGET" ${options[@]+"${options[@]}"} --
            "${runtime[@]}" --command "${CMD[@]}" "$@")
 else
     qargv=(python3 "$qemu_runner" --workspace "$PWD" "${runtime[@]}")

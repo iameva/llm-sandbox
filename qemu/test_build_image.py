@@ -4,8 +4,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from qemu import provision_agents
 from qemu.sandbox import qemu_command
 from qemu.build_image import SEED_FILES, build_script
 from qemu.provision_agents import (AGENTS, PACKAGES, PLAYWRIGHT_BROWSERS, PLAYWRIGHT_VERSION,
@@ -67,6 +69,13 @@ class BuildTests(unittest.TestCase):
         # Playwright looks for one browser build; a range would drift from it.
         self.assertRegex(PLAYWRIGHT_VERSION, r'^\d+\.\d+\.\d+$')
         self.assertEqual(set(PLAYWRIGHT_BROWSERS), {'firefox', 'chromium', 'webkit'})
+
+    def test_omnigent_is_pinned(self):
+        # The full access hook replaces an internal function.
+        commands = []
+        with patch.object(provision_agents, 'stage'):
+            provision_agents.install_omnigent(lambda command, **kwargs: commands.append(command))
+        self.assertRegex(commands[-1][-1], r'^omnigent==\d+\.\d+\.\d+$')
 
     def test_webkit_ubuntu_libraries_are_pinned(self):
         self.assertTrue(LAUNCHPAD_FILES.startswith('https://'))

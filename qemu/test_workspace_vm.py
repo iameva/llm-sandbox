@@ -67,6 +67,12 @@ class NameTests(unittest.TestCase):
         self.assertEqual(workspace_key(Path('/p/app')), first)
 
 
+class PermissionTests(unittest.TestCase):
+    def test_legacy_flag_follows_the_harness(self):
+        self.assertEqual(workspace_vm.with_permission_default(['omnigent', '--debug', 'claude', '-p', 'codex'], '--x'),
+                         ['omnigent', '--debug', 'claude', '--x', '-p', 'codex'])
+
+
 class RootTests(Fixture):
     def test_root_most_running_vm_wins(self):
         project = self.base/'p'/'listo'
@@ -311,7 +317,7 @@ class SupervisorStartTests(Fixture):
     FAKE = """import os, sys
 argv = sys.argv[1:]
 fd = int(argv[argv.index('--status-fd')+1])
-print('argv', argv)
+print('argv', argv, flush=True)  # before ready, which lets the test read it
 mode = os.environ['FAKE_MODE']
 if mode == 'ready':
     os.write(fd, b'ready\\n')

@@ -11,6 +11,7 @@ VMs started by the old launcher first. Installation removes the old
 
 | Command | What it does |
 | --- | --- |
+| `,omni up [PATH...]` | Start workspaces and keep them online until you press Ctrl-C there. |
 | `,omni` | Start the default agent in the current folder. |
 | `,omni codex` or `,omni claude` | Start another session on the same project. |
 | `,omni shell` | Keep the workspace online from a shell. |
@@ -18,7 +19,7 @@ VMs started by the old launcher first. Installation removes the old
 | `,omni doctor` | Check this project's state, mounts, login, server and harnesses. |
 | `,omni -- doctor` | Run Omnigent’s own doctor inside the VM. |
 | `,omni logs` | Show the end of the supervisor log and the active proxy log path. |
-| `,omni stop` | Shut down this idle workspace now. |
+| `,omni stop [PATH]` | Shut down this workspace or the one for `PATH`. |
 | `,omni restart` | Stop this idle VM and open a new default session using current settings. |
 
 `,omni claude` skips permission prompts by default. `,omni codex` skips
@@ -33,7 +34,36 @@ running workspace above it or starts one in the current folder.
 Use `SANDBOX_OMNIGENT_ROOT="$PWD" ,omni` to limit the mount to the current
 folder or reopen its old history. Use the same override for management commands.
 
-### Working from your phone
+### Keep workspaces online with `,omni up`
+
+`,omni up` starts one VM and one Omnigent host per workspace, and holds them
+in the foreground:
+
+```sh
+cd ~/code/listo && ,omni up          # this workspace
+,omni up ~/code/listo ~/code/dia     # several at once
+```
+
+- Leave that terminal open. The VMs have **no idle timer**. Ctrl-C, closing
+  the terminal or killing the command stops every VM it started, even during
+  work. A second Ctrl-C forces it.
+- On the phone, select the host and start a session in `/work/NAME`, or
+  message an old session of that workspace to resume it.
+- Every Claude and Codex session starts with **full access inside the VM**,
+  whatever mode the phone shows.
+- `,omni claude`, `,omni codex` and `,omni shell` join the running VM. Closing
+  them leaves the host online.
+- If it shows `login required`, run the printed command in another terminal.
+- Put `--mcp-port PORT` or `--no-host-mcp` before the paths. Joining terminals
+  must request the same ports, so `SANDBOX_MCP_PORTS` is easier.
+- All sessions in a workspace share one checkout. Worktrees are disabled.
+- Keep the computer awake:
+  `systemd-inhibit --what=idle:sleep ,omni up ~/code/listo`.
+
+Without `,omni up`, a launch still starts a VM by itself, with the timers
+described below. That mode will be removed once `,omni up` is accepted.
+
+### Working from your phone without `,omni up`
 
 1. In the project, run `,omni login SERVER_URL` if you haven't signed in.
    The server hostname must be on the [allowlist](#network-policy).
@@ -57,8 +87,8 @@ missed. Starting a stopped VM requires a local launch.
 If a host is missing, check `,omni doctor` and `,omni logs`. A question mark
 means the value could not be verified. A local-only server stays inside the
 VM. A remote connection uses the outbound proxy. No inbound web port opens.
-Stop and restart refuse open terminals, active work or unknown activity.
-Use `--force` only if you intend to interrupt them.
+For VMs started without `,omni up`, stop and restart refuse open terminals,
+active work or unknown activity. Use `--force` only if you intend to interrupt them.
 
 See [Omnigent settings and troubleshooting](qemu/OMNIGENT.md) for optional
 logins, workspace identity and shutdown controls.
@@ -76,7 +106,7 @@ sh install.sh
 
 `install.sh` installs the launchers, the image manager and the runtime; it never builds or downloads an image. `,sandbox-image update` builds a new image in an isolated build VM, boots it to check every agent, tool and both browsers, then selects it for future launches. Running VMs keep their base. Rerun `install.sh` after pulling changes, and `update` to refresh agents and tools. See the [image lifecycle](qemu/IMAGE_LIFECYCLE.md) for configuration, staged activation and rollback.
 
-The image holds Claude, Codex, Pi, OMP, OpenCode and Antigravity (`agy`) at their current releases, plus [omnigent](https://github.com/omnigent-ai/omnigent), Rust stable (with `rust-src`), Go, Node and npm, zsh, tmux, Neovim, Vim and the other tools listed in `qemu/guest_verify.py`. Playwright's Firefox, Chromium and WebKit live read-only in `/opt/ms-playwright` (`PLAYWRIGHT_BROWSERS_PATH`). WebKit is Playwright's Ubuntu 24.04 build, so the image adds pinned Ubuntu copies of ICU 74, libjpeg8 and libx264 that Fedora lacks; a project pinned to another Playwright version should point that variable under `/workspace`. The Playwright version is pinned in `qemu/provision_agents.py`, because each release expects one browser build. Packages installed during a session disappear with its VM; change the recipe and rebuild to keep them.
+The image holds Claude, Codex, Pi, OMP, OpenCode and Antigravity (`agy`) at their current releases, plus a pinned [omnigent](https://github.com/omnigent-ai/omnigent) ([how to update it](qemu/OMNIGENT.md)), Rust stable (with `rust-src`), Go, Node and npm, zsh, tmux, Neovim, Vim and the other tools listed in `qemu/guest_verify.py`. Playwright's Firefox, Chromium and WebKit live read-only in `/opt/ms-playwright` (`PLAYWRIGHT_BROWSERS_PATH`). WebKit is Playwright's Ubuntu 24.04 build, so the image adds pinned Ubuntu copies of ICU 74, libjpeg8 and libx264 that Fedora lacks; a project pinned to another Playwright version should point that variable under `/workspace`. The Playwright version is pinned in `qemu/provision_agents.py`, because each release expects one browser build. Packages installed during a session disappear with its VM; change the recipe and rebuild to keep them.
 
 `install.sh` backs up a differing installed allowlist to `egress-allowlist.txt.bak` before replacing it. Each launch loads the allowlist when it starts.
 
