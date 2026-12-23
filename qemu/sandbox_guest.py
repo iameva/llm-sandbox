@@ -106,7 +106,16 @@ mkdir -p -m 700 "$CODEX_SQLITE_HOME"
 exec codex -c "sqlite_home=\"$CODEX_SQLITE_HOME\"" "$@"
 ''')
     wrapper.chmod(0o755)
-    return {'OMNIGENT_CODEX_PATH': str(wrapper)}
+    # Omnigent filters the environment twice, at daemon and runner startup.
+    return {
+        'OMNIGENT_CODEX_PATH': str(wrapper),
+        'OMNIGENT_RUNNER_ENV_PASSTHROUGH': ','.join((
+            'PLAYWRIGHT_BROWSERS_PATH', 'ZDOTDIR',
+            'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+            'http_proxy', 'https_proxy', 'no_proxy',
+            'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'OMNIGENT_ANALYTICS',
+        )),
+    }
 
 
 def prompt_for(command, environment):

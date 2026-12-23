@@ -29,7 +29,13 @@ class SandboxTests(unittest.TestCase):
             self.assertFalse(wrapper.exists())
             mounts.append({'target': '/home/fedora/.omnigent'})
             env = omnigent_environment(mounts, root, wrapper)
-            self.assertEqual(env, {'OMNIGENT_CODEX_PATH': str(wrapper)})
+            self.assertEqual(env['OMNIGENT_CODEX_PATH'], str(wrapper))
+            self.assertCountEqual(env['OMNIGENT_RUNNER_ENV_PASSTHROUGH'].split(','), [
+                'PLAYWRIGHT_BROWSERS_PATH', 'ZDOTDIR',
+                'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY',
+                'http_proxy', 'https_proxy', 'no_proxy',
+                'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC', 'OMNIGENT_ANALYTICS',
+            ])
             codex = root/'codex'
             codex.write_text('''#!/bin/sh
 printf '%s\\n' "$CODEX_SQLITE_HOME" "$@"
