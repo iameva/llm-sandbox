@@ -23,6 +23,11 @@ folders named `app` can appear under the same name with distinct IDs. Moving
 a repository changes its key. Old state is left in place. For old subfolder
 histories use the override printed at launch.
 
+Omnigent's Codex session databases are stored in `codex-sqlite` inside this
+state folder so a replacement VM can reopen them. You can resume an existing
+conversation from Omnigent when the workspace host comes back online. Running
+commands and terminal processes end when the VM exits.
+
 A new workspace copies the shared login file and selected personal settings
 from `~/.config/llm-sandbox/omnigent`. The settings are server, default
 agent, model and default harness. Provider secrets in YAML, host identity

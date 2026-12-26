@@ -28,6 +28,8 @@ class SandboxTests(unittest.TestCase):
             self.assertEqual(omnigent_environment(mounts, root, wrapper), {})
             self.assertFalse(wrapper.exists())
             mounts.append({'target': '/home/fedora/.omnigent'})
+            omnigent_environment(mounts, wrapper=wrapper)
+            self.assertIn('CODEX_SQLITE_HOME="/home/fedora/.omnigent/codex-sqlite/', wrapper.read_text())
             env = omnigent_environment(mounts, root, wrapper)
             self.assertEqual(env['OMNIGENT_CODEX_PATH'], str(wrapper))
             self.assertCountEqual(env['OMNIGENT_RUNNER_ENV_PASSTHROUGH'].split(','), [
@@ -54,7 +56,11 @@ printf '%s\\n' "$CODEX_SQLITE_HOME" "$@"
 
             first = launch('one')
             self.assertNotEqual(first, launch('two'))
+            (Path(first)/'state.sqlite').write_text('saved state')
+            wrapper.unlink()
+            omnigent_environment(mounts, root, wrapper)
             self.assertEqual(first, launch('one'))
+            self.assertEqual((Path(first)/'state.sqlite').read_text(), 'saved state')
 
     @unittest.skipUnless(shutil.which('codex'), 'needs the Codex CLI')
     def test_real_omnigent_codex_startup_with_linked_memories(self):

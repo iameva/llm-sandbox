@@ -92,10 +92,13 @@ def zsh_directory(home, settings):
     return str(local)
 
 
-def omnigent_environment(mounts, sqlite_home, wrapper=Path('/usr/local/libexec/llm-sandbox/omnigent-codex')):
+def omnigent_environment(mounts, sqlite_home=None, wrapper=Path('/usr/local/libexec/llm-sandbox/omnigent-codex')):
     """Omnigent filters CODEX_SQLITE_HOME and links shared memories into each home."""
-    if not any(m['target'] == '/home/fedora/.omnigent' for m in mounts):
+    state = Path('/home/fedora/.omnigent')
+    if not any(m['target'] == str(state) for m in mounts):
         return {}
+    # The Omnigent export supports WAL and is locked to one VM at a time.
+    sqlite_home = sqlite_home if sqlite_home is not None else state/'codex-sqlite'
     wrapper.parent.mkdir(parents=True, exist_ok=True)
     wrapper.write_text(rf'''#!/bin/sh
 set -eu
@@ -259,13 +262,14 @@ def session():
         target = Path(asset['target'])
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(Path('/mnt/seed')/asset['seed'], target)
-    # Keep SQLite's WAL and shared-memory files on the guest disk. State exports
-    # under /home/fedora remain shared, but cannot cover this directory.
+    # Standalone Codex keeps its SQLite files on the guest disk. Its shared
+    # configuration mount is not exclusively locked for WAL access.
     sqlite_home = Path('/var/lib/llm-sandbox/codex-sqlite')
     sqlite_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     sqlite_home.chmod(0o700)
     os.chown(sqlite_home, user.pw_uid, user.pw_gid)
-    omnigent_env = omnigent_environment(mounts, sqlite_home)
+    # Verification uses a disposable database and leaves the shared state alone.
+    omnigent_env = omnigent_environment(mounts, sqlite_home if config.get('verify') else None)
     # A second view of the project under its own name, so tools that label
     # sessions by folder tell projects apart. Needs root to mount.
     workdir = config.get('workdir')
